@@ -1,0 +1,245 @@
+"""Discover local providers and normalize balance / quota responses."""
+import json
+import math
+import os
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import requests
+import win32cred
+import pywintypes
+from PyQt5.QtCore import QThread, pyqtSignal
+
+from codex_reader import WindowQuota
+
+DEEPSEEK = "https://api.deepseek.com/user/balance"
+PRODUCTS = {"coding-plan": "Coding Plan", "agent-plan": "Agent Plan",
+            "coding-plan-team": "Coding 团队", "agent-plan-team": "Agent 团队"}
+KINDS = {"deepseek": "DeepSeek 余额", **PRODUCTS, "money": "自定义 · 账户余额",
+         "remaining": "自定义 · 剩余百分比", "used": "自定义 · 已用百分比"}
+
+
+@dataclass
+class Reading:
+    name: str
+    detail: str
+    short: WindowQuota = None
+    week: WindowQuota = None
+    balance: str = ""
+    note: str = ""
+    error: str = ""
+
+
+def discover():
+    home = Path.home()
+    found = {}
+    if (home / ".codex/sessions").is_dir() or shutil.which("codex"):
+        found["codex"] = "Codex"
+    if (home / ".gemini/antigravity").is_dir() or (home / "AppData/Roaming/Antigravity").exists():
+        found["gemini"] = "Antigravity"
+    if (claude_folder().is_dir() or shutil.which("claude")) and native_claude():
+        found["claude"] = "Claude Code"
+    return found
+
+
+def credential(uid, value=None):
+    target = "AgentQuotaTray/" + uid
+    if value is None:
+        try:
+            return win32cred.CredRead(target, win32cred.CRED_TYPE_GENERIC)["CredentialBlob"].decode("utf-16-le")
+        except pywintypes.error as exc:
+            if exc.winerror == 1168:
+                return ""
+            raise
+    if value:
+        win32cred.CredWrite(dict(Type=win32cred.CRED_TYPE_GENERIC, TargetName=target,
+                                 UserName="AgentQuotaTray", CredentialBlob=value,
+                                 Persist=win32cred.CRED_PERSIST_LOCAL_MACHINE), 0)
+    else:
+        try:
+            win32cred.CredDelete(target, win32cred.CRED_TYPE_GENERIC)
+        except pywintypes.error as exc:
+            if exc.winerror != 1168:
+                raise
+
+
+def lookup(data, path):
+    for segment in path.strip().split("."):
+        data = data[int(segment)] if isinstance(data, list) else data[segment]
+    return data
+
+
+def window(value, weekly, reset=None, used=False):
+    if value is None or isinstance(value, bool):
+        raise ValueError()
+    amount = float(value)
+    if not 0 <= amount <= 100:
+        raise ValueError()
+    remaining = 100 - amount if used else amount
+    stamp = None
+    if reset:
+        stamp = int(reset) if str(reset).isdigit() else int(datetime.fromisoformat(reset).timestamp())
+        if stamp > 100000000000:
+            stamp //= 1000
+        datetime.fromtimestamp(stamp)
+    return WindowQuota("每周" if weekly else "5 小时", 100 - remaining, remaining,
+                       10080 if weekly else 300, stamp, bool(stamp and stamp <= time.time()))
+
+
+def money(value, currency):
+    amount = float(value)
+    if not math.isfinite(amount):
+        raise ValueError()
+    symbol = {"CNY": "¥", "USD": "$"}.get(currency, currency + " ")
+    return f"{symbol}{amount:,.2f}"
+
+
+def parse_response(spec, data):
+    kind = spec["kind"]
+    result = Reading(spec["name"], "API 余额")
+    if kind == "deepseek":
+        balances = data["balance_infos"]
+        first = balances[0]
+        result.balance = money(first["total_balance"], first["currency"])
+        if len(balances) > 1:
+            result.note = " · ".join(money(x["total_balance"], x["currency"]) for x in balances[1:])
+        elif "granted_balance" in first:
+            result.note = "含赠送 " + money(first["granted_balance"], first["currency"])
+    elif kind == "money":
+        result.balance = money(lookup(data, spec["field"]), spec["currency"])
+    elif kind in PRODUCTS:
+        result.detail = "火山方舟"
+        items = data.get("data", data)["items"]
+        item = next((item for item in items if item.get("product") == kind), None)
+        if not item or not item.get("subscribed"):
+            result.error = "未找到有效订阅"
+            return result
+        for period in item["periods"]:
+            label = period["label"]
+            if label in ("5h", "weekly"):
+                win = window(period["percent"], label == "weekly", period.get("reset_at"), True)
+                if label == "5h":
+                    result.short = win
+                else:
+                    result.week = win
+    else:
+        result.detail = "自定义套餐"
+        for key in ("short", "week"):
+            if spec.get(key):
+                reset_path = spec.get(key + "_reset")
+                reset = lookup(data, reset_path) if reset_path else None
+                setattr(result, key, window(lookup(data, spec[key]), key == "week", reset, kind == "used"))
+    if not (result.balance or result.short or result.week):
+        raise ValueError()
+    return result
+
+
+def ark_plan(spec):
+    exe = shutil.which("arkcli.exe") or shutil.which("arkcli.cmd")
+    if not exe:
+        return Reading(spec["name"], "火山方舟", error="未安装 arkcli")
+    env = dict(os.environ, ARKCLI_NO_UPDATE_NOTIFIER="1", ARKCLI_CALLER_TYPE="ai_agent",
+               ARKCLI_CALLER_NAME="codex", ARKCLI_SKILL_NAME="arkcli-usage")
+    def run(*args):
+        task = subprocess.run([exe, *args, "--format", "json"], env=env, timeout=15,
+                              capture_output=True, stdin=subprocess.DEVNULL,
+                              creationflags=subprocess.CREATE_NO_WINDOW)
+        if task.returncode:
+            return {}
+        response = json.loads(task.stdout)
+        return response.get("data", response)
+    if not run("auth", "status").get("logged_in"):
+        return Reading(spec["name"], "火山方舟", error="请重新登录 arkcli")
+    return parse_response(spec, run("usage", "plan", "--product", spec["kind"]))
+
+
+def fetch(spec, key=None):
+    failed = Reading(spec["name"], KINDS[spec["kind"]])
+    try:
+        if spec["kind"] in PRODUCTS:
+            return ark_plan(spec)
+        url = DEEPSEEK if spec["kind"] == "deepseek" else spec["url"]
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.query or parsed.fragment:
+            failed.error = "需要无查询参数的 HTTPS 地址"
+            return failed
+        if key is None:
+            key = credential(spec["id"])
+        if not key and spec["kind"] == "deepseek":
+            failed.error = "请添加 API Key"
+            return failed
+        headers = {"Authorization": "Bearer " + key} if key else {}
+        with requests.get(url, headers=headers, timeout=(4, 8), allow_redirects=False) as response:
+            if response.status_code != 200:
+                failed.error = ("密钥无效或无权限" if response.status_code in (401, 403)
+                                else f"请求失败 HTTP {response.status_code}")
+                return failed
+            return parse_response(spec, response.json())
+    except (requests.RequestException, subprocess.TimeoutExpired, OSError):
+        failed.error = "连接失败，请检查网络"
+    except pywintypes.error:
+        failed.error = "无法读取 Windows 凭据"
+    except (ValueError, KeyError, IndexError, AttributeError, TypeError, OverflowError):
+        failed.error = "请检查返回字段和数值"
+    return failed
+
+
+def claude_folder():
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+
+
+def native_claude():
+    settings = claude_folder() / "settings.json"
+    try:
+        env = json.loads(settings.read_text("utf-8-sig")).get("env", {}) if settings.exists() else {}
+        base = env.get("ANTHROPIC_BASE_URL", os.getenv("ANTHROPIC_BASE_URL", ""))
+        return (not base or urlsplit(base).hostname == "api.anthropic.com") and not any(
+            env.get(k) or os.getenv(k) for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+        )
+    except (ValueError, OSError, AttributeError, TypeError):
+        return False
+
+
+def claude_code():
+    folder = claude_folder()
+    result = Reading("Claude Code", "原生订阅")
+    if not native_claude():
+        result.error = "未使用原生订阅"
+        return result
+    try:
+        result.error = "等待状态栏额度数据"
+        snapshot = folder / "quota-tray-limits.json"
+        if snapshot.is_file():
+            data = json.loads(snapshot.read_text("utf-8"))
+            for key, attr in (("five_hour", "short"), ("seven_day", "week")):
+                if data.get(key):
+                    row = data[key]
+                    setattr(result, attr, window(row["used_percentage"], attr == "week", row["resets_at"], True))
+            if result.short or result.week:
+                result.error = ""
+    except (ValueError, OSError, AttributeError, TypeError, KeyError, OverflowError):
+        result.error = "无法读取 Claude Code 配置"
+    return result
+
+
+class SourceWorker(QThread):
+    ready = pyqtSignal(str, object)
+
+    def __init__(self, uid, spec=None, key=None):
+        super().__init__()
+        self.uid, self.spec, self.key = uid, spec, key
+
+    def run(self):
+        try:
+            result = claude_code() if self.uid == "claude" else fetch(self.spec, self.key)
+        except Exception:
+            result = Reading("Claude Code" if self.uid == "claude" else self.spec["name"],
+                             "读取失败", error="请检查服务配置")
+        finally:
+            self.key = None
+        self.ready.emit(self.uid, result)

@@ -1,0 +1,25 @@
+# Local account settings, credentials and runtime state
+/config.json
+/config.tmp
+/.quota.lock
+.env
+.env.*
+*.key
+*.pem
+*.log
+*.db
+*.sqlite*
+*.jsonl
+
+# Python and Windows build outputs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+CodexQuota.exe
+.vs/
+.vscode/
+Thumbs.db
+Desktop.ini

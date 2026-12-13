@@ -1,0 +1,1106 @@
+"""Windows Taskbar Pill + Flyout Popover for local AI Agent quota monitoring."""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+from datetime import datetime
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+
+from PyQt5.QtCore import QEvent, QThread, pyqtSignal, QLockFile, QPoint, QRectF, Qt, QTimer
+from PyQt5.QtGui import QColor, QCursor, QFont, QIcon, QLinearGradient, QPainter, QPen, QPixmap, QPainterPath
+from PyQt5.QtWidgets import (
+    QAction,
+    QActionGroup,
+    QApplication,
+    QToolButton,
+    QMenu,
+    QSystemTrayIcon,
+    QWidget,
+)
+
+from PyQt5.QtNetwork import QLocalServer, QLocalSocket
+from antigravity_reader import read_antigravity
+from taskbar import TaskbarDock
+from sources import Reading, SourceWorker, discover
+from source_dialog import SourceDialog
+from codex_reader import CodexQuotaSnapshot, WindowQuota, format_tokens, QuotaReader
+
+APP_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = APP_DIR / "config.json"
+STARTUP_VBS = (
+    Path(os.environ.get("APPDATA", ""))
+    / "Microsoft"
+    / "Windows"
+    / "Start Menu"
+    / "Programs"
+    / "Startup"
+    / "AgentQuotaTray.vbs"
+)
+
+REFRESH_INTERVAL_MS = 10_000
+
+
+def status_color(remaining: float) -> str:
+    if remaining >= 50:
+        return "#4ade80"  # crisp green matching preview
+    if remaining >= 20:
+        return "#facc15"  # warm amber matching preview
+    return "#f87171"  # red
+
+
+def make_tray_icon(remaining: Optional[float]) -> QIcon:
+    icon = QIcon()
+    accent = QColor(status_color(remaining) if remaining is not None else "#a1a1aa")
+    text = f"{int(round(remaining))}" if remaining is not None else "--"
+
+    for size in (16, 24, 32, 48, 64):
+        pm = QPixmap(size, size)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.TextAntialiasing)
+
+        path = QPainterPath()
+        radius = max(3.0, size * 0.22)
+        path.addRoundedRect(QRectF(1, 1, size - 2, size - 2), radius, radius)
+        p.fillPath(path, accent)
+
+        px_size = int(size * (0.44 if len(text) >= 3 else 0.54))
+        font = QFont("Segoe UI")
+        font.setPixelSize(max(8, px_size))
+        font.setBold(True)
+        p.setFont(font)
+        p.setPen(QColor("#09090b"))
+        p.drawText(pm.rect(), Qt.AlignCenter, text)
+        p.end()
+        icon.addPixmap(pm)
+
+    return icon
+
+
+def load_config() -> dict:
+    default = {
+        "pill_x": None,
+        "pill_y": None,
+        "pinned": False,
+    }
+    if not CONFIG_PATH.exists():
+        return default
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        default.update(data)
+    except Exception:
+        pass
+    return default
+
+
+def save_config(cfg: dict) -> None:
+    try:
+        temporary = CONFIG_PATH.with_suffix(".tmp")
+        temporary.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(CONFIG_PATH)
+    except OSError:
+        pass
+
+
+def is_autostart_enabled() -> bool:
+    return STARTUP_VBS.exists()
+
+
+def set_autostart(enabled: bool) -> None:
+    if enabled:
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        exe = str(pythonw if pythonw.exists() else sys.executable)
+        script = str(APP_DIR / "app.py")
+        vbs = (
+            'Set WshShell = CreateObject("WScript.Shell")\n'
+            f'WshShell.Run """{exe}"" ""{script}""", 0, False\n'
+        )
+        STARTUP_VBS.parent.mkdir(parents=True, exist_ok=True)
+        STARTUP_VBS.write_text(vbs, encoding="utf-16")
+    else:
+        if STARTUP_VBS.exists():
+            try:
+                STARTUP_VBS.unlink()
+            except OSError:
+                pass
+
+
+def system_appearance(cfg):
+    import winreg
+    path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+    light, transparent = True, False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+            light = bool(winreg.QueryValueEx(key, "SystemUsesLightTheme")[0])
+            transparent = bool(winreg.QueryValueEx(key, "EnableTransparency")[0])
+    except OSError:
+        pass
+    theme = cfg.get("theme", "auto")
+    if theme in ("light", "dark"):
+        light = theme == "light"
+    return light, cfg.get("transparent", transparent)
+
+
+def snap_point(point, size, enabled=True):
+    screen = QApplication.screenAt(point + QPoint(size.width() // 2, size.height() // 2))
+    area = (screen or QApplication.primaryScreen()).availableGeometry().adjusted(6, 6, -6, -6)
+    def align(value, lo, hi):
+        if enabled and abs(value - lo) <= 18:
+            return lo
+        if enabled and abs(value - hi) <= 18:
+            return hi
+        return max(lo, min(hi, value))
+    return QPoint(align(point.x(), area.left(), area.right() - size.width() + 1),
+                  align(point.y(), area.top(), area.bottom() - size.height() + 1))
+
+
+def percent(win):
+    return f"{win.remaining_percent:.0f}%" if win and not win.expired else "—"
+
+
+def draw_text(p, rect, label, color, size=12, bold=False, align=Qt.AlignLeft):
+    font = QFont("Microsoft YaHei UI")
+    font.setPixelSize(size)
+    font.setBold(bold)
+    p.setFont(font)
+    p.setPen(QColor(color))
+    p.drawText(QRectF(*rect), align | Qt.AlignVCenter, label)
+
+
+class QuotaFlyoutWidget(QWidget):
+    """A draggable panel with matching columns for the two reset windows."""
+
+    def __init__(self, on_deactivate):
+        super().__init__()
+        self._on_deactivate = on_deactivate
+        self._shared_menu = None
+        self.drag_offset = None
+        self.snap_enabled = True
+        self.snap = CodexQuotaSnapshot(False)
+        self.groups = {}
+        self.ag_error = "读取中…"
+        self.ag_time = ""
+        self.setCursor(Qt.OpenHandCursor)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint)
+        self.setFixedSize(358, 302)
+        self.rows = []
+        self.plan_count = 0
+        self.offset = 0
+        self.buttons = {}
+        tools = [
+            ("add", "\ue710", "添加和管理监控项"),
+            ("refresh", "\ue72c", "立即刷新全部额度"),
+            ("pin", "\ue718", "固定面板"),
+            ("snap", "\ue8a7", "吸附到屏幕边缘"),
+            ("settings", "\ue713", "外观和显示方式"),
+            ("close", "\ue711", "收起面板"),
+        ]
+        for index, (key, glyph, hint) in enumerate(tools):
+            button = QToolButton(self)
+            button.setText(glyph)
+            button.setToolTip(hint)
+            button.setAccessibleName(hint)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setGeometry(166 + index * 30, 10, 27, 27)
+            button.setCheckable(key in ("pin", "snap"))
+            self.buttons[key] = button
+        self.apply_theme(*system_appearance({}))
+
+    def apply_theme(self, light, transparent):
+        self.light, self.transparent = light, transparent
+        self.ink = "#172334" if light else "#f1f5f9"
+        self.muted = "#536478" if light else "#b2bfce"
+        self.line = "#d8e0e9" if light else "#384354"
+        self.accent = "#0069bb" if light else "#89c7ff"
+        fill = "#d9ecfc" if light else "#234668"
+        self.setStyleSheet(f"""
+            QToolButton {{ font: 13px 'Segoe MDL2 Assets'; color: {self.muted};
+                           border: 0; border-radius: 6px; background: transparent; }}
+            QToolButton:hover {{ background: {self.line}; color: {self.ink}; }}
+            QToolButton:checked {{ background: {fill}; color: {self.accent}; }}
+            QToolButton:pressed {{ background: {self.line}; }}
+        """)
+        self.update()
+
+    def update_snapshot(self, snap):
+        self.snap = snap
+        self.update()
+
+    def update_ag(self, groups, error):
+        self.groups, self.ag_error = groups, error
+        self.ag_time = datetime.now().strftime("%H:%M") if not error else ""
+        self.update()
+
+    def draw_meter(self, p, x, y, win, color):
+        label = percent(win)
+        draw_text(p, (x, y, 104, 21), label, self.ink, 15, True)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(self.line))
+        p.drawRoundedRect(QRectF(x, y + 24, 98, 4), 2, 2)
+        if not win or win.expired:
+            note = "待更新" if win else "暂无数据"
+        else:
+            p.setBrush(QColor("#dc6b39" if win.remaining_percent < 20 else color))
+            p.drawRoundedRect(QRectF(x, y + 24, 0.98 * win.remaining_percent, 4), 2, 2)
+            note = "暂无重置时间"
+            if win.resets_at:
+                at = datetime.fromtimestamp(win.resets_at)
+                note = at.strftime("%H:%M 重置" if at.date() == datetime.now().date() else "%m/%d %H:%M")
+        draw_text(p, (x, y + 31, 110, 18), note, self.muted, 11)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        bg = QColor("#f8fbff" if self.light else "#151d29")
+        bg.setAlpha(238 if self.transparent else 255)
+        p.setBrush(bg)
+        p.setPen(QPen(QColor(self.line), 1))
+        p.drawRoundedRect(QRectF(.5, .5, self.width()-1, self.height()-1), 14, 14)
+        draw_text(p, (17, 8, 170, 30), "剩余额度", self.ink, 16, True)
+        snap = self.snap
+        y = 46
+        for i, row in enumerate(self.rows[self.offset:self.offset + 6], self.offset):
+            is_api = i >= self.plan_count
+            if i == self.offset or i == self.plan_count:
+                draw_text(p, (17, y, 104, 22), "API 余额" if is_api else "订阅额度", self.accent, 12, True)
+                if not is_api:
+                    draw_text(p, (126, y, 100, 22), "5 小时", self.muted, 12)
+                    draw_text(p, (239, y, 100, 22), "每周", self.muted, 12)
+                y += 30
+            p.setPen(QColor(self.line))
+            p.drawLine(17, y - 6, 340, y - 6)
+            if is_api:
+                draw_text(p, (17, y+1, 170, 26), row.name, self.ink, 13, True)
+                draw_text(p, (178, y+1, 162, 26), row.error or row.balance or "读取中…",
+                          self.muted if row.error else self.ink, 12 if row.error else 16, True, Qt.AlignRight)
+                if row.note and not row.error:
+                    draw_text(p, (17, y+26, 323, 18), row.note, self.muted, 11, False, Qt.AlignRight)
+                y += 52
+                continue
+            draw_text(p, (17, y+3, 107, 22), row.name, self.ink, 13, True)
+            draw_text(p, (17, y+26, 107, 19), row.detail, self.muted, 11)
+            if row.error:
+                draw_text(p, (126, y+6, 216, 36), row.error, self.muted, 12)
+            else:
+                colors = ("#0b987a", "#3477e1", "#965cc7") if self.light else ("#44d7ac", "#78adff", "#c697ff")
+                color = colors[i % len(colors)]
+                self.draw_meter(p, 126, y, row.short, color)
+                self.draw_meter(p, 239, y, row.week, color)
+            y += 63
+        if not self.rows:
+            draw_text(p, (17, 80, 324, 40), "点击上方 ＋ 添加监控项", self.muted, 13, False, Qt.AlignCenter)
+        bottom = self.height() - 39
+        p.setPen(QColor(self.line))
+        p.drawLine(17, bottom, 340, bottom)
+        footer = f"Codex 今日 {snap.today_sessions} 个会话 · {format_tokens(snap.today_tokens)} tokens"
+        if len(self.rows) > 6:
+            footer = f"滚轮查看更多    {self.offset+1}–{self.offset+6} / {len(self.rows)}"
+        elif not any(r.name.startswith("Codex") for r in self.rows):
+            footer = f"{len(self.rows)} 个监控项"
+        draw_text(p, (17, bottom+5, 270, 26), footer, self.muted, 11)
+        draw_text(p, (283, bottom+5, 57, 26), self.ag_time, self.muted, 11, False, Qt.AlignRight)
+
+    def fit_rows(self):
+        self.offset = min(self.offset, max(0, len(self.rows) - 6))
+        count = min(len(self.rows), 6)
+        plans = min(count, max(0, self.plan_count - self.offset))
+        balances = count - plans
+        sections = int(plans > 0) + int(balances > 0)
+        self.setFixedHeight(85 + 30 * sections + 63 * plans + 52 * balances if count else 170)
+        self.update()
+
+    def wheelEvent(self, event):
+        delta = -1 if event.angleDelta().y() > 0 else 1
+        self.offset = max(0, min(self.offset + delta, len(self.rows) - 6))
+        self.fit_rows()
+        event.accept()
+
+    moved = pyqtSignal(QPoint)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.drag_start = self.pos()
+            self.drag_offset = event.globalPos() - self.pos()
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self.drag_offset is not None:
+            self.move(snap_point(event.globalPos() - self.drag_offset, self.size(), self.snap_enabled))
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.drag_offset is not None:
+            if self.pos() != self.drag_start:
+                self.moved.emit(self.pos())
+            self.drag_offset = None
+            self.setCursor(Qt.OpenHandCursor)
+            event.accept()
+
+    def changeEvent(self, event) -> None:
+        if event.type() == QEvent.ActivationChange and not self.isActiveWindow():
+            self._on_deactivate()
+        super().changeEvent(event)
+
+    def contextMenuEvent(self, event) -> None:
+        if self._shared_menu is not None:
+            self._shared_menu.exec_(QCursor.pos())
+
+
+class TaskbarPillWidget(QWidget):
+    """Two quota rows shared by docked and floating modes."""
+
+    dock_requested = pyqtSignal()
+
+    def __init__(self, cfg: dict, on_click, on_moved, docked=False) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.docked = docked
+        self._on_click = on_click
+        self._on_moved = on_moved
+        self._shared_menu: Optional[QMenu] = None
+        self._active = False
+        self._hovered = False
+        self._press_global: Optional[QPoint] = None
+        self._drag_offset: Optional[QPoint] = None
+        self._moved = False
+
+        flags = Qt.FramelessWindowHint | Qt.Tool
+        if not docked:
+            self.setAttribute(Qt.WA_TranslucentBackground)
+            flags |= Qt.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("左键展开额度面板 · 右键切换显示方式")
+
+        self.selected = []
+        self.manage = None
+        self.setFixedSize(205, 34)
+        self.apply_theme(*system_appearance(cfg))
+        if not docked:
+            self.restore_position()
+
+    def set_active(self, active: bool) -> None:
+        self._active = active
+        self.update()
+
+    def apply_theme(self, light, transparent):
+        self.light, self.transparent = light, transparent
+        self.blend = None
+        self.update()
+
+    def match_taskbar(self):
+        if not self.docked or not self.transparent or not self.isVisible():
+            return
+        from taskbar import bounds, user
+        rect = bounds(int(self.winId()))
+        if rect.isEmpty():
+            return
+        user.GetDC.restype = wintypes.HDC
+        dc = user.GetDC(None)
+        if not dc:
+            return
+        try:
+            colors = []
+            for x in (rect.left() - 3, rect.right() + 3):
+                rgb = ctypes.windll.gdi32.GetPixel(wintypes.HDC(dc), x, rect.center().y())
+                if rgb < 0:
+                    return
+                colors.append(QColor(rgb & 255, (rgb >> 8) & 255, (rgb >> 16) & 255))
+            if self.blend != colors:
+                self.blend = colors
+                self.update()
+        finally:
+            user.ReleaseDC(None, wintypes.HDC(dc))
+
+    def reset_position(self) -> None:
+        self.cfg["pill_x"] = None
+        self.cfg["pill_y"] = None
+        save_config(self.cfg)
+        self.restore_position()
+
+    def restore_position(self) -> None:
+        screen = QApplication.primaryScreen()
+        if not screen:
+            return
+        full = screen.geometry()
+        avail = screen.availableGeometry()
+
+        x = self.cfg.get("pill_x")
+        y = self.cfg.get("pill_y")
+        if isinstance(x, int) and isinstance(y, int):
+            screen = QApplication.screenAt(QPoint(x, y)) or screen
+            full = screen.geometry()
+            nx = max(full.left(), min(x, full.right() - self.width()))
+            ny = max(full.top(), min(y, full.bottom() - self.height()))
+            self.move(snap_point(QPoint(nx, ny), self.size(), self.cfg.get("snap", True)))
+            return
+
+        self.move(avail.right() - self.width() - 6, avail.bottom() - self.height() - 6)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        light = self.light
+        if self.docked and self.blend:
+            gradient = QLinearGradient(0, 0, self.width(), 0)
+            gradient.setColorAt(0, self.blend[0])
+            gradient.setColorAt(1, self.blend[1])
+            p.fillRect(self.rect(), gradient)
+            light = sum(c.lightness() for c in self.blend) > 260
+        else:
+            bg = QColor("#f4f8fd" if light else "#192230")
+            if self.docked:
+                p.fillRect(self.rect(), bg)
+            else:
+                bg.setAlpha(232 if self.transparent else 255)
+                p.setPen(QColor("#b7c8de" if light else "#45576e"))
+                p.setBrush(bg)
+                p.drawRoundedRect(QRectF(.5, .5, self.width()-1, self.height()-1), 8, 8)
+        if self._hovered or self._active:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(60, 140, 230, 25))
+            p.drawRoundedRect(QRectF(0, 0, self.width(), self.height()), 6, 6)
+        ink = "#142438" if light else "#f5f8ff"
+        muted = "#41556a" if light else "#bdcce0"
+        if not self.selected:
+            draw_text(p, (0, 0, 205, 34), "＋ 管理额度", ink, 12, True, Qt.AlignCenter)
+        for i, row in enumerate(self.selected):
+            windows = (row.short, row.week)
+            y = 1 + i * 16 if len(self.selected) > 1 else 9
+            name = row.name
+            color = ("#007560" if light else "#51dfb9") if not i else ("#185bb7" if light else "#8bbcff")
+            if row.balance or row.error:
+                draw_text(p, (7, y, 75, 16), name, color, 11, True)
+                draw_text(p, (86, y, 112, 16), row.balance or "待连接", ink, 11, True, Qt.AlignRight)
+                continue
+            draw_text(p, (7, y, 76, 16), name, color, 11, True)
+            for x, label, win in ((83, "5h", windows[0]), (146, "周", windows[1])):
+                draw_text(p, (x, y, 17, 16), label, muted, 10)
+                warning = win and not win.expired and win.remaining_percent < 20
+                value_color = ("#b53314" if light else "#ff997f") if warning else ink
+                draw_text(p, (x+15, y, 37, 16), percent(win), value_color, 11, True, Qt.AlignRight)
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._press_global = event.globalPos()
+            self._drag_offset = event.globalPos() - self.frameGeometry().topLeft()
+            self._moved = False
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        if not self.docked and self._drag_offset is not None and event.buttons() & Qt.LeftButton:
+            if (event.globalPos() - self._press_global).manhattanLength() > 5:
+                self._moved = True
+                self.move(snap_point(event.globalPos() - self._drag_offset, self.size(), self.cfg.get("snap", True)))
+                self._on_moved()
+            event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            was_moved = self._moved
+            self._drag_offset = None
+            self._press_global = None
+            self._moved = False
+            if was_moved:
+                screen = QApplication.primaryScreen()
+                if (self.cfg.get("snap", True) and screen.geometry().contains(event.globalPos())
+                        and event.globalPos().y() > screen.availableGeometry().bottom()):
+                    self.dock_requested.emit()
+                    event.accept()
+                    return
+                pos = self.pos()
+                self.cfg["pill_x"] = pos.x()
+                self.cfg["pill_y"] = pos.y()
+                save_config(self.cfg)
+            else:
+                if not self.selected and self.manage:
+                    self.manage()
+                else:
+                    self._on_click()
+            event.accept()
+
+    def contextMenuEvent(self, event) -> None:
+        if self._shared_menu is not None:
+            self._shared_menu.exec_(QCursor.pos())
+
+
+class MonitorInfo(ctypes.Structure):
+    _fields_ = [
+        ("size", wintypes.DWORD),
+        ("rect", wintypes.RECT),
+        ("work", wintypes.RECT),
+        ("flags", wintypes.DWORD),
+    ]
+
+
+class AntigravityWorker(QThread):
+    ready = pyqtSignal(dict, str, str)
+
+    def run(self):
+        self.ready.emit(*read_antigravity())
+
+
+class RefreshWorker(QThread):
+    ready = pyqtSignal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.reader = QuotaReader()
+
+    def run(self):
+        try:
+            snapshot = self.reader.read()
+        except Exception as exc:
+            snapshot = CodexQuotaSnapshot(False, error=f"读取失败 · {type(exc).__name__}")
+        self.ready.emit(snapshot)
+
+
+def fullscreen_on_monitor(widget):
+    user = ctypes.windll.user32
+    user.GetForegroundWindow.restype = wintypes.HWND
+    foreground = user.GetForegroundWindow()
+    if not foreground:
+        return False
+    hwnd = wintypes.HWND(foreground)
+    name = ctypes.create_unicode_buffer(128)
+    user.GetClassNameW(hwnd, name, len(name))
+    if name.value in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+        return False
+    bounds = wintypes.RECT()
+    if not user.GetWindowRect(hwnd, ctypes.byref(bounds)):
+        return False
+    info = MonitorInfo()
+    info.size = ctypes.sizeof(info)
+    user.MonitorFromWindow.restype = wintypes.HANDLE
+    monitor = user.MonitorFromWindow(wintypes.HWND(int(widget.winId())), 2)
+    if not user.GetMonitorInfoW(wintypes.HANDLE(monitor), ctypes.byref(info)):
+        return False
+    rect = info.rect
+    return (bounds.left <= rect.left and bounds.top <= rect.top
+            and bounds.right >= rect.right and bounds.bottom >= rect.bottom)
+
+
+class QuotaTrayApp:
+    def __init__(self) -> None:
+        self.cfg = load_config()
+        self.dialog = None
+        self.detected = discover()
+        self.readings = {}
+        self.jobs = {}
+        self.checked = {}
+        self._pinned = bool(self.cfg.get("pinned", False))
+        self.ag_worker = AntigravityWorker()
+        self.ag_worker.ready.connect(self.render_ag)
+        self.last_ag = -100
+        self.ag_groups = {}
+        self.ag_plan = ""
+        self.ag_error = "正在读取"
+        self.worker = RefreshWorker()
+        self.worker.ready.connect(self.render)
+        self._resume_panel = False
+        self.dock = TaskbarDock()
+        self.mode = self.cfg.get("mode", "bar")
+        if self.mode not in ("bar", "icon", "float"):
+            self.mode = "bar"
+        self.button = TaskbarPillWidget(self.cfg, self.toggle_flyout, None, docked=True)
+        self.button.setAttribute(Qt.WA_ShowWithoutActivating)
+
+        self.pill = TaskbarPillWidget(
+            self.cfg,
+            on_click=self.toggle_flyout,
+            on_moved=self.position_flyout,
+        )
+        self.flyout = QuotaFlyoutWidget(on_deactivate=self._handle_flyout_deactivate)
+        self.pill.manage = self.button.manage = self.manage_sources
+
+        self.flyout.moved.connect(self.save_panel_position)
+        self.flyout.setWindowTitle("Codex 额度详情")
+        self.button.setWindowTitle("Codex 额度条")
+        # Shared right-click menu
+        self.menu = QMenu()
+        self.act_toggle = QAction("展开额度面板", self.menu)
+        self.act_toggle.triggered.connect(self.toggle_flyout)
+
+        self.act_pin = QAction("固定面板（点击外部不收起）", self.menu)
+        self.act_pin.setCheckable(True)
+        self.act_pin.setChecked(self._pinned)
+        self.act_pin.triggered.connect(self._on_toggle_pin)
+
+        self.modes = QActionGroup(self.menu)
+        self.modes.setExclusive(True)
+        for key, text in (("bar", "显示额度条"), ("icon", "仅显示图标"), ("float", "桌面悬浮")):
+            action = self.modes.addAction(text)
+            action.setCheckable(True)
+            action.setData(key)
+            action.setChecked(key == self.mode)
+        self.modes.triggered.connect(self.change_mode)
+        self.pill.dock_requested.connect(self.modes.actions()[0].trigger)
+        self.act_reset_pos = QAction("重置面板和悬浮位置", self.menu)
+        self.act_reset_pos.triggered.connect(self._on_reset_pos)
+
+        self.act_refresh = QAction("立即刷新", self.menu)
+        self.act_refresh.triggered.connect(lambda: self.refresh(force=True))
+
+        self.act_autostart = QAction("开机自启", self.menu)
+        self.act_autostart.setCheckable(True)
+        self.act_autostart.setChecked(is_autostart_enabled())
+        self.act_autostart.triggered.connect(self._on_toggle_autostart)
+
+        self.act_quit = QAction("退出", self.menu)
+        self.act_quit.triggered.connect(QApplication.quit)
+
+        self.menu.addAction(self.act_toggle)
+        self.menu.addActions(self.modes.actions())
+        self.menu.addSeparator()
+        self.menu.addAction(self.act_pin)
+        self.menu.addAction(self.act_reset_pos)
+        self.act_snap = self.menu.addAction("吸附屏幕边缘")
+        self.act_snap.setCheckable(True)
+        self.act_snap.setChecked(self.cfg.get("snap", True))
+        self.flyout.snap_enabled = self.act_snap.isChecked()
+        self.act_snap.triggered.connect(self.set_snapping)
+        self.appearance = self.menu.addMenu("外观")
+        self.themes = QActionGroup(self.appearance)
+        for key, name in (("auto", "跟随 Windows"), ("light", "浅色"), ("dark", "深色")):
+            action = self.themes.addAction(name)
+            action.setData(key)
+            action.setCheckable(True)
+            action.setChecked(key == self.cfg.get("theme", "auto"))
+            self.appearance.addAction(action)
+        self.themes.triggered.connect(self.select_theme)
+        self.appearance.addSeparator()
+        self.transparency = self.appearance.addAction("融入任务栏底色 · 面板半透明")
+        self.transparency.setCheckable(True)
+        self.transparency.setChecked(system_appearance(self.cfg)[1])
+        self.transparency.triggered.connect(self.set_transparency)
+        self.current_appearance = None
+        self.apply_appearance()
+        buttons = self.flyout.buttons
+        buttons["add"].clicked.connect(self.manage_sources)
+        self.menu.addAction("添加和管理监控项…", self.manage_sources)
+        buttons["refresh"].clicked.connect(self.act_refresh.trigger)
+        buttons["pin"].setChecked(self._pinned)
+        buttons["pin"].clicked.connect(self.act_pin.trigger)
+        buttons["snap"].setChecked(self.flyout.snap_enabled)
+        buttons["snap"].clicked.connect(self.act_snap.trigger)
+        buttons["close"].clicked.connect(self.hide_flyout)
+        buttons["settings"].clicked.connect(self.open_settings)
+        self.menu.addSeparator()
+        self.menu.addAction(self.act_refresh)
+        self.menu.addAction(self.act_autostart)
+        self.menu.addSeparator()
+        self.menu.addAction(self.act_quit)
+
+        self.button._shared_menu = self.menu
+        self.pill._shared_menu = self.menu
+        self.flyout._shared_menu = self.menu
+
+        # System tray icon as companion
+        self._tray_icon = make_tray_icon(None)
+        self.tray = QSystemTrayIcon(self._tray_icon, QApplication.instance())
+        self.tray.setToolTip("AI 额度中心")
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.setContextMenu(self.menu)
+        QApplication.instance().aboutToQuit.connect(self.cleanup)
+
+        self.pill.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.flyout.setAttribute(Qt.WA_ShowWithoutActivating)
+
+        self.scan_timer = QTimer()
+        self.scan_timer.timeout.connect(self.detect_changes)
+        self.scan_timer.start(60000)
+        self.theme_timer = QTimer()
+        self.theme_timer.timeout.connect(self.apply_appearance)
+        self.theme_timer.start(2000)
+        self.z_timer = QTimer()
+        self.z_timer.timeout.connect(self.sync_visibility)
+        self.z_timer.start(350)
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(REFRESH_INTERVAL_MS)
+        self.refresh()
+        self.sync_visibility()
+        if self._pinned:
+            self.show_flyout()
+
+    def source_category(self, uid):
+        for spec in self.cfg.get("sources", []):
+            if spec["id"] == uid and spec["kind"] in ("deepseek", "money"):
+                return "API"
+        return "订阅"
+
+    def subscription_names(self):
+        tier = self.flyout.snap.plan_type.strip()
+        codex = f"ChatGPT {tier.title()}" if tier else ""
+        return {"codex": codex, "gemini": self.ag_plan}
+
+    def source_names(self):
+        names = dict(self.detected)
+        for uid, plan in self.subscription_names().items():
+            if uid in names and plan:
+                names[uid] += " · " + plan
+        names.update({spec["id"]: spec["name"] for spec in self.cfg.get("sources", [])})
+        return names
+
+    def slot_ids(self):
+        names = self.source_names()
+        visible = [uid for uid in names if uid not in self.cfg.get("hidden", [])]
+        default = (visible + ["", ""])[:2]
+        selected = self.cfg.get("slots", default)
+        if "third" in selected:
+            selected = ["gemini" if uid == "third" and "gemini" not in selected else uid for uid in selected]
+        return [uid if uid in visible else "" for uid in selected]
+
+    def manage_sources(self):
+        if self.dialog:
+            self.dialog.raise_()
+            return
+        self.dialog = SourceDialog(self)
+        area = self.flyout.screen().availableGeometry()
+        self.dialog.move(max(area.left(), min(self.flyout.x(), area.right() - self.dialog.width() - 10)),
+                         max(area.top() + 36, area.center().y() - self.dialog.height() // 2))
+        self.dialog.exec_()
+        self.dialog.deleteLater()
+        self.dialog = None
+
+    def scan_sources(self):
+        self.detected = discover()
+        self.apply_sources()
+        self.refresh(force=True)
+
+    def apply_sources(self):
+        save_config(self.cfg)
+        self.render_rows()
+        self.poll_sources()
+
+    def poll_sources(self, force=False):
+        specs = {s["id"]: s for s in self.cfg.get("sources", [])}
+        if "claude" in self.detected:
+            specs["claude"] = None
+        for uid, spec in specs.items():
+            if uid in self.jobs or uid in self.cfg.get("hidden", []):
+                continue
+            previous = self.readings.get(uid)
+            interval = 300 if spec or (previous and previous.error) else 60
+            if not force and time.monotonic() - self.checked.get(uid, -1000) < interval:
+                continue
+            self.checked[uid] = time.monotonic()
+            job = SourceWorker(uid, spec.copy() if spec else None)
+            self.jobs[uid] = job
+            job.ready.connect(self.finish_source)
+            job.start()
+
+    def finish_source(self, uid, result):
+        job = self.jobs.pop(uid)
+        job.wait()
+        job.deleteLater()
+        if uid in self.source_names() and (uid == "claude" or job.spec in self.cfg.get("sources", [])):
+            self.readings[uid] = result
+            self.render_rows()
+
+    def render_rows(self):
+        snap = self.flyout.snap
+        plans_by_id = self.subscription_names()
+        self.readings["codex"] = Reading("Codex", plans_by_id["codex"] or "套餐待确认",
+                                         snap.primary, snap.secondary, error=snap.error)
+        self.readings["gemini"] = Reading("Antigravity", plans_by_id["gemini"] or "套餐待确认", self.ag_groups.get("gemini-5h"),
+                                          self.ag_groups.get("gemini-weekly"), error=self.ag_error)
+        names = self.source_names()
+        visible = {}
+        for uid, title in names.items():
+            if uid in self.cfg.get("hidden", []):
+                continue
+            row = self.readings.get(uid, Reading(title, "", error="读取中…"))
+            if uid == "claude" and not any(w and not w.expired for w in (row.short, row.week)):
+                continue
+            visible[uid] = row
+        plans = [row for uid, row in visible.items() if self.source_category(uid) == "订阅"]
+        balances = [row for uid, row in visible.items() if self.source_category(uid) == "API"]
+        self.flyout.rows = plans + balances
+        self.flyout.plan_count = len(plans)
+        if self.dialog and not self.dialog.job:
+            for index in range(self.dialog.items.count()):
+                item = self.dialog.items.item(index)
+                uid = item.data(Qt.UserRole)
+                if uid in visible:
+                    for box in self.dialog.slots:
+                        index_in_box = box.findData(uid)
+                        if index_in_box >= 0:
+                            box.setItemText(index_in_box, names[uid])
+                    self.dialog.items.blockSignals(True)
+                    origin = self.source_category(uid)
+                    item.setText(f"{origin}    {names[uid]}    {visible[uid].error}")
+                    self.dialog.items.blockSignals(False)
+        self.flyout.fit_rows()
+        selected = [visible[uid] for uid in self.slot_ids() if uid in visible]
+        for widget in (self.pill, self.button):
+            widget.selected = selected
+            widget.update()
+        tips = []
+        for row in visible.values():
+            usage = row.error or row.balance or f"5h {percent(row.short)} · 周 {percent(row.week)}"
+            title = f"{row.name} · {row.detail}" if row in plans and row.detail else row.name
+            tips.append(f"{title}  {usage}")
+        tooltip = "\n".join(tips) or "点击添加监控项"
+        self.tray.setToolTip(tooltip)
+        self.pill.setToolTip(tooltip)
+        self.button.setToolTip(tooltip)
+        icon_value = selected[0].short if selected else None
+        self.tray.setIcon(make_tray_icon(icon_value.remaining_percent if icon_value and not icon_value.expired else None))
+        if self.flyout.isVisible():
+            self.position_flyout()
+
+    def detect_changes(self):
+        detected = discover()
+        if detected != self.detected:
+            self.detected = detected
+            self.render_rows()
+            self.poll_sources()
+
+    def open_settings(self):
+        button = self.flyout.buttons["settings"]
+        self.menu.popup(button.mapToGlobal(QPoint(0, button.height())))
+
+    def select_theme(self, action):
+        self.cfg["theme"] = action.data()
+        if action.data() == "auto":
+            self.cfg.pop("transparent", None)
+        else:
+            self.cfg["transparent"] = False
+        save_config(self.cfg)
+        self.apply_appearance()
+
+    def set_transparency(self, enabled):
+        self.cfg["transparent"] = enabled
+        save_config(self.cfg)
+        self.apply_appearance()
+
+    def apply_appearance(self):
+        appearance = system_appearance(self.cfg)
+        if self.current_appearance != appearance:
+            self.current_appearance = appearance
+            self.transparency.setChecked(appearance[1])
+            for widget in (self.flyout, self.pill, self.button):
+                widget.apply_theme(*appearance)
+        if not fullscreen_on_monitor(self.button if self.button.isVisible() else self.pill):
+            self.button.match_taskbar()
+
+    def set_snapping(self, enabled):
+        self.cfg["snap"] = enabled
+        self.flyout.snap_enabled = enabled
+        self.flyout.buttons["snap"].setChecked(enabled)
+        save_config(self.cfg)
+        if enabled:
+            self.pill.restore_position()
+            if self.flyout.isVisible() and "panel_x" in self.cfg:
+                self.save_panel_position(snap_point(self.flyout.pos(), self.flyout.size()))
+
+    def cleanup(self):
+        self.theme_timer.stop()
+        self.z_timer.stop()
+        self.button.hide()
+        self.dock.release()
+        self.tray.hide()
+
+    def change_mode(self, action):
+        self.mode = action.data()
+        self.cfg["mode"] = self.mode
+        save_config(self.cfg)
+        self.button.hide()
+        self.dock.release()
+        self.sync_visibility()
+        self.position_flyout()
+
+    def sync_visibility(self):
+        docked = self.mode == "bar" and self.dock.place(self.button)
+        if docked:
+            if not self.button.isVisible():
+                self.button.show()
+                self.dock.place(self.button)
+                self.button.match_taskbar()
+                self.button.update()
+        else:
+            self.button.hide()
+            self.dock.release()
+        self.tray.setVisible(not docked)
+        full = fullscreen_on_monitor(self.button if docked else self.pill)
+        self.pill.setVisible(self.mode == "float" and not full)
+        if full and self.flyout.isVisible():
+            self._resume_panel = self._pinned
+            self.hide_flyout()
+        elif not full and self._resume_panel:
+            self._resume_panel = False
+            self.show_flyout()
+        if self.flyout.isVisible():
+            self.position_flyout()
+
+    def save_panel_position(self, point):
+        self.cfg.update(panel_x=point.x(), panel_y=point.y())
+        save_config(self.cfg)
+        self.position_flyout()
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self.toggle_flyout()
+
+    def position_flyout(self) -> None:
+        if self.flyout.drag_offset is not None:
+            return
+        anchor = self.dock.anchor if self.button.isVisible() else self.tray.geometry()
+        if self.mode == "float":
+            anchor = self.pill.geometry()
+        x, y = self.cfg.get("panel_x"), self.cfg.get("panel_y")
+        custom = isinstance(x, int) and isinstance(y, int)
+        point = QPoint(x, y) if custom else anchor.center()
+        screen = QApplication.screenAt(point) or QApplication.primaryScreen()
+        area = screen.availableGeometry().adjusted(6, 6, -6, -6)
+        width, height = self.flyout.width(), self.flyout.height()
+        if not custom:
+            x = (anchor.right() if anchor.isValid() else area.right()) - width + 1
+            y = anchor.top() - height - 8 if anchor.isValid() else area.bottom() - height
+            if y < area.top():
+                y = anchor.bottom() + 8
+        point = QPoint(max(area.left(), min(x, area.right() - width + 1)),
+                       max(area.top(), min(y, area.bottom() - height + 1)))
+        self.flyout.move(snap_point(point, self.flyout.size(), custom and self.flyout.snap_enabled))
+
+    def toggle_flyout(self) -> None:
+        if self.flyout.isVisible():
+            self.hide_flyout()
+        else:
+            self.show_flyout()
+
+    def show_flyout(self) -> None:
+        self.refresh()
+        self.position_flyout()
+        self.flyout.show()
+        self.flyout.raise_()
+        if not self._pinned:
+            self.flyout.activateWindow()
+        self.button.set_active(True)
+        self.pill.set_active(True)
+        self.act_toggle.setText("收起额度面板")
+
+    def hide_flyout(self) -> None:
+        self.flyout.hide()
+        self.button.set_active(False)
+        self.pill.set_active(False)
+        self.act_toggle.setText("展开额度面板")
+
+    def _handle_flyout_deactivate(self) -> None:
+        if self._pinned or self.menu.isVisible() or self.dialog:
+            return
+        # If user clicked the pill itself, let mouseReleaseEvent toggle cleanly
+        cursor = self.pill.cursor().pos()
+        if self.button.isVisible() and self.dock.anchor.contains(cursor):
+            return
+        if self.pill.isVisible() and self.pill.geometry().contains(cursor):
+            return
+        if self.tray.isVisible() and self.tray.geometry().contains(cursor):
+            return
+        self.hide_flyout()
+
+    def _on_toggle_pin(self, checked: bool) -> None:
+        self._pinned = checked
+        self.flyout.buttons["pin"].setChecked(checked)
+        if not checked and self.flyout.isVisible():
+            self.flyout.activateWindow()
+        self.cfg["pinned"] = checked
+        save_config(self.cfg)
+
+    def _on_reset_pos(self) -> None:
+        self.cfg.pop("panel_x", None)
+        self.cfg.pop("panel_y", None)
+        self.pill.reset_position()
+        if self.flyout.isVisible():
+            self.position_flyout()
+
+    def _on_toggle_autostart(self, checked: bool) -> None:
+        set_autostart(checked)
+        self.act_autostart.setChecked(is_autostart_enabled())
+
+    def refresh(self, force=False) -> None:
+        self.poll_sources(force)
+        active = set(self.detected).difference(self.cfg.get("hidden", []))
+        if "gemini" in active and not self.ag_worker.isRunning() and (force or time.monotonic() - self.last_ag >= 60):
+            self.last_ag = time.monotonic()
+            self.flyout.buttons["refresh"].setEnabled(False)
+            self.ag_worker.start()
+        if not self.worker.isRunning():
+            self.worker.start()
+
+    def render(self, snap: CodexQuotaSnapshot) -> None:
+        self.flyout.update_snapshot(snap)
+        self.render_rows()
+
+    def render_ag(self, groups, error, plan):
+        self.ag_plan = plan
+        self.flyout.buttons["refresh"].setEnabled(True)
+        self.ag_groups, self.ag_error = groups, error
+        self.flyout.update_ag(groups, error)
+        self.flyout.buttons["refresh"].setToolTip(error or "刷新额度 · 上次读取 " + datetime.now().strftime("%H:%M:%S"))
+        self.render_rows()
+
+
+def main() -> int:
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setFont(QFont("Microsoft YaHei UI", 9))
+
+    if "--test" in sys.argv:
+        snap = QuotaReader().read()
+        panel = QuotaFlyoutWidget(lambda: None)
+        panel.update_snapshot(snap)
+        print("SELF_TEST_OK:", snap)
+        return 0
+
+    lock = QLockFile(str(APP_DIR / ".quota.lock"))
+    lock.setStaleLockTime(0)
+    endpoint = "AgentQuotaTray-" + os.environ.get("USERNAME", "user")
+    if not lock.tryLock(0):
+        socket = QLocalSocket()
+        socket.connectToServer(endpoint)
+        socket.waitForConnected(600)
+        return 0
+    controller = QuotaTrayApp()
+    server = QLocalServer()
+    server.setSocketOptions(QLocalServer.UserAccessOption)
+    def activate():
+        connection = server.nextPendingConnection()
+        if connection:
+            connection.deleteLater()
+            controller.toggle_flyout()
+    server.newConnection.connect(activate)
+    server.listen(endpoint)
+    result = app.exec_()
+    controller.worker.wait()
+    controller.ag_worker.wait()
+    for job in controller.jobs.values():
+        job.wait()
+    controller.tray.hide()
+    return result
+
+
+if __name__ == "__main__":
+    sys.exit(main())
