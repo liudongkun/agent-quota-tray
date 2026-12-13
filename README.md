@@ -4,6 +4,11 @@
 </picture>
 
 <p align="center">
+  <a href="https://github.com/liudongkun/agent-quota-tray/releases/download/v1.0.0/AIQuota-Windows-x64.zip"><img src="docs/images/download.svg" width="320" alt="下载 Windows x64 免安装版 ZIP"></a><br>
+  <a href="https://github.com/liudongkun/agent-quota-tray/releases/tag/v1.0.0">v1.0.0 · 发行说明与校验值</a>　·　50.2 MiB　·　无需安装 Python
+</p>
+
+<p align="center">
   <a href="#快速开始"><b>快速开始</b></a>　·　
   <a href="docs/guide.md">图文指南</a>　·　
   <a href="docs/guide.md#自定义接口">接入自己的服务</a>　·　
@@ -19,9 +24,9 @@
 
 ## 快速开始
 
-**已拿到 Windows x64 便携包**
+**[下载 Windows x64 便携包](https://github.com/liudongkun/agent-quota-tray/releases/download/v1.0.0/AIQuota-Windows-x64.zip)**
 
-1. 将 `AI额度中心-Windows-x64.zip` **全部解压**到可写文件夹，保留 `_internal` 目录。
+1. 将 `AIQuota-Windows-x64.zip` **全部解压**到可写文件夹，保留 `_internal` 目录。
 2. 双击 **`AIQuota.exe`**。无需安装 Python。点击任务栏额度条或通知区图标，打开面板。
 3. 点右上角 **＋**，勾选要看的服务，再用「任务栏」旁的两个下拉框安排显示顺序。
 
