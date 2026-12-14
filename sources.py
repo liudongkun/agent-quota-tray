@@ -33,6 +33,9 @@ class Reading:
     balance: str = ""
     note: str = ""
     error: str = ""
+    uid: str = ""
+    provider: str = ""
+    breakdown: tuple = ()
 
 
 def discover():
@@ -105,6 +108,10 @@ def parse_response(spec, data):
     if kind == "deepseek":
         balances = data["balance_infos"]
         first = balances[0]
+        result.provider = "deepseek"
+        result.breakdown = tuple((label, money(first[key], first["currency"]))
+                                 for label, key in (("充值余额","topped_up_balance"),("赠送余额","granted_balance"))
+                                 if first.get(key) is not None)
         result.balance = money(first["total_balance"], first["currency"])
         if len(balances) > 1:
             result.note = " · ".join(money(x["total_balance"], x["currency"]) for x in balances[1:])

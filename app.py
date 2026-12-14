@@ -29,9 +29,11 @@ from antigravity_reader import read_antigravity
 from taskbar import TaskbarDock
 from sources import Reading, SourceWorker, discover
 from source_dialog import SourceDialog
+from usage_page import UsagePage, Flip
+from brands import paint_logo, compact
 from codex_reader import CodexQuotaSnapshot, WindowQuota, format_tokens, QuotaReader
 
-APP_DIR = Path(__file__).resolve().parent
+APP_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
 STARTUP_VBS = (
     Path(os.environ.get("APPDATA", ""))
@@ -122,6 +124,8 @@ def set_autostart(enabled: bool) -> None:
             'Set WshShell = CreateObject("WScript.Shell")\n'
             f'WshShell.Run """{exe}"" ""{script}""", 0, False\n'
         )
+        if getattr(sys, "frozen", False):
+            vbs = vbs.splitlines(True)[0] + f'WshShell.Run """{sys.executable}""", 0, False\n'
         STARTUP_VBS.parent.mkdir(parents=True, exist_ok=True)
         STARTUP_VBS.write_text(vbs, encoding="utf-16")
     else:
@@ -198,6 +202,7 @@ class QuotaFlyoutWidget(QWidget):
         tools = [
             ("add", "\ue710", "添加和管理监控项"),
             ("refresh", "\ue72c", "立即刷新全部额度"),
+            ("usage", "\ue9d2", "用量统计与趋势"),
             ("pin", "\ue718", "固定面板"),
             ("snap", "\ue8a7", "吸附到屏幕边缘"),
             ("settings", "\ue713", "外观和显示方式"),
@@ -209,9 +214,12 @@ class QuotaFlyoutWidget(QWidget):
             button.setToolTip(hint)
             button.setAccessibleName(hint)
             button.setCursor(Qt.PointingHandCursor)
-            button.setGeometry(166 + index * 30, 10, 27, 27)
+            button.setGeometry(136 + index * 30, 10, 27, 27)
             button.setCheckable(key in ("pin", "snap"))
             self.buttons[key] = button
+        self.on_usage = False
+        self.usage_page = UsagePage(self)
+        self.flip = Flip(self)
         self.apply_theme(*system_appearance({}))
 
     def apply_theme(self, light, transparent):
@@ -228,10 +236,35 @@ class QuotaFlyoutWidget(QWidget):
             QToolButton:checked {{ background: {fill}; color: {self.accent}; }}
             QToolButton:pressed {{ background: {self.line}; }}
         """)
+        self.usage_page.theme()
         self.update()
+
+    def set_face(self, usage):
+        self.on_usage = usage
+        button = self.buttons["usage"]
+        button.setText("\ue72b" if usage else "\ue9d2")
+        hint = "返回剩余额度" if usage else "用量统计与趋势"
+        button.setToolTip(hint)
+        button.setAccessibleName(hint)
+        if usage:
+            self.usage_page.theme()
+            self.usage_page.setGeometry(17, 45, self.width()-34, self.height()-55)
+            self.usage_page.refresh()
+        self.usage_page.setVisible(usage)
+        if not usage:
+            self.fit_rows()
+        self.update()
+
+    def keyPressEvent(self, event):
+        if self.on_usage and event.key() == Qt.Key_Escape:
+            self.flip.turn(False)
+            return
+        super().keyPressEvent(event)
 
     def update_snapshot(self, snap):
         self.snap = snap
+        if self.on_usage:
+            self.usage_page.refresh()
         self.update()
 
     def update_ag(self, groups, error):
@@ -264,7 +297,10 @@ class QuotaFlyoutWidget(QWidget):
         p.setBrush(bg)
         p.setPen(QPen(QColor(self.line), 1))
         p.drawRoundedRect(QRectF(.5, .5, self.width()-1, self.height()-1), 14, 14)
-        draw_text(p, (17, 8, 170, 30), "剩余额度", self.ink, 16, True)
+        if self.on_usage:
+            draw_text(p, (17, 8, 115, 30), "用量统计", self.ink, 16, True)
+            return
+        draw_text(p, (17, 8, 115, 30), "剩余额度", self.ink, 16, True)
         snap = self.snap
         y = 46
         for i, row in enumerate(self.rows[self.offset:self.offset + 6], self.offset):
@@ -278,14 +314,16 @@ class QuotaFlyoutWidget(QWidget):
             p.setPen(QColor(self.line))
             p.drawLine(17, y - 6, 340, y - 6)
             if is_api:
-                draw_text(p, (17, y+1, 170, 26), row.name, self.ink, 13, True)
+                shift = paint_logo(p, row, self.light, 17, y+5, 18)
+                draw_text(p, (17+shift, y+1, 158-shift, 26), row.name, self.ink, 13, True)
                 draw_text(p, (178, y+1, 162, 26), row.error or row.balance or "读取中…",
                           self.muted if row.error else self.ink, 12 if row.error else 16, True, Qt.AlignRight)
                 if row.note and not row.error:
                     draw_text(p, (17, y+26, 323, 18), row.note, self.muted, 11, False, Qt.AlignRight)
                 y += 52
                 continue
-            draw_text(p, (17, y+3, 107, 22), row.name, self.ink, 13, True)
+            shift = paint_logo(p, row, self.light, 17, y+5, 17)
+            draw_text(p, (17+shift, y+3, 107-shift, 22), row.name, self.ink, 13, True)
             draw_text(p, (17, y+26, 107, 19), row.detail, self.muted, 11)
             if row.error:
                 draw_text(p, (126, y+6, 216, 36), row.error, self.muted, 12)
@@ -301,6 +339,8 @@ class QuotaFlyoutWidget(QWidget):
         p.setPen(QColor(self.line))
         p.drawLine(17, bottom, 340, bottom)
         footer = f"Codex 今日 {snap.today_sessions} 个会话 · {format_tokens(snap.today_tokens)} tokens"
+        if snap.report:
+            footer = f"Codex 今日 {format_tokens(snap.today_tokens)}  ·  累计 {format_tokens(snap.report.total)} tokens"
         if len(self.rows) > 6:
             footer = f"滚轮查看更多    {self.offset+1}–{self.offset+6} / {len(self.rows)}"
         elif not any(r.name.startswith("Codex") for r in self.rows):
@@ -309,6 +349,8 @@ class QuotaFlyoutWidget(QWidget):
         draw_text(p, (283, bottom+5, 57, 26), self.ag_time, self.muted, 11, False, Qt.AlignRight)
 
     def fit_rows(self):
+        if self.on_usage:
+            return
         self.offset = min(self.offset, max(0, len(self.rows) - 6))
         count = min(len(self.rows), 6)
         plans = min(count, max(0, self.plan_count - self.offset))
@@ -318,6 +360,9 @@ class QuotaFlyoutWidget(QWidget):
         self.update()
 
     def wheelEvent(self, event):
+        if self.on_usage:
+            event.accept()
+            return
         delta = -1 if event.angleDelta().y() > 0 else 1
         self.offset = max(0, min(self.offset + delta, len(self.rows) - 6))
         self.fit_rows()
@@ -476,13 +521,14 @@ class TaskbarPillWidget(QWidget):
         for i, row in enumerate(self.selected):
             windows = (row.short, row.week)
             y = 1 + i * 16 if len(self.selected) > 1 else 9
-            name = row.name
+            shift = paint_logo(p, row, light, 6, y+1, 14)
+            name = compact(row)
             color = ("#007560" if light else "#51dfb9") if not i else ("#185bb7" if light else "#8bbcff")
             if row.balance or row.error:
-                draw_text(p, (7, y, 75, 16), name, color, 11, True)
+                draw_text(p, (6+shift, y, 77-shift, 16), name, color, 11, True)
                 draw_text(p, (86, y, 112, 16), row.balance or "待连接", ink, 11, True, Qt.AlignRight)
                 continue
-            draw_text(p, (7, y, 76, 16), name, color, 11, True)
+            draw_text(p, (6+shift, y, 77-shift, 16), name, color, 11, True)
             for x, label, win in ((83, "5h", windows[0]), (146, "周", windows[1])):
                 draw_text(p, (x, y, 17, 16), label, muted, 10)
                 warning = win and not win.expired and win.remaining_percent < 20
@@ -695,6 +741,8 @@ class QuotaTrayApp:
         self.current_appearance = None
         self.apply_appearance()
         buttons = self.flyout.buttons
+        buttons["usage"].clicked.connect(lambda: self.flyout.flip.turn(not self.flyout.on_usage))
+        self.menu.addAction("用量统计…", self.show_usage)
         buttons["add"].clicked.connect(self.manage_sources)
         self.menu.addAction("添加和管理监控项…", self.manage_sources)
         buttons["refresh"].clicked.connect(self.act_refresh.trigger)
@@ -770,6 +818,11 @@ class QuotaTrayApp:
             selected = ["gemini" if uid == "third" and "gemini" not in selected else uid for uid in selected]
         return [uid if uid in visible else "" for uid in selected]
 
+    def show_usage(self):
+        if not self.flyout.isVisible():
+            self.show_flyout()
+        self.flyout.flip.turn(True)
+
     def manage_sources(self):
         if self.dialog:
             self.dialog.raise_()
@@ -826,17 +879,22 @@ class QuotaTrayApp:
                                           self.ag_groups.get("gemini-weekly"), error=self.ag_error)
         names = self.source_names()
         visible = {}
+        kinds = {spec["id"]:spec["kind"] for spec in self.cfg.get("sources", [])}
         for uid, title in names.items():
             if uid in self.cfg.get("hidden", []):
                 continue
             row = self.readings.get(uid, Reading(title, "", error="读取中…"))
             if uid == "claude" and not any(w and not w.expired for w in (row.short, row.week)):
                 continue
+            row.uid = uid
+            row.provider = kinds.get(uid,uid)
             visible[uid] = row
         plans = [row for uid, row in visible.items() if self.source_category(uid) == "订阅"]
         balances = [row for uid, row in visible.items() if self.source_category(uid) == "API"]
         self.flyout.rows = plans + balances
         self.flyout.plan_count = len(plans)
+        if self.flyout.on_usage:
+            self.flyout.usage_page.refresh()
         if self.dialog and not self.dialog.job:
             for index in range(self.dialog.items.count()):
                 item = self.dialog.items.item(index)
@@ -1002,6 +1060,10 @@ class QuotaTrayApp:
 
     def hide_flyout(self) -> None:
         self.flyout.hide()
+        self.flyout.flip.motion.stop()
+        self.flyout.flip.setEnabled(False)
+        if self.flyout.on_usage:
+            self.flyout.set_face(False)
         self.button.set_active(False)
         self.pill.set_active(False)
         self.act_toggle.setText("展开额度面板")
@@ -1072,7 +1134,14 @@ def main() -> int:
         snap = QuotaReader().read()
         panel = QuotaFlyoutWidget(lambda: None)
         panel.update_snapshot(snap)
-        print("SELF_TEST_OK:", snap)
+        from brands import FILES, logo
+        if any(logo(key, light).pixmap(16, 16).isNull() for key in FILES for light in (True, False)):
+            return 2
+        panel.set_face(True)
+        panel.grab()
+        if snap.report and snap.report.issues:
+            return 3
+        print("SELF_TEST_OK")
         return 0
 
     lock = QLockFile(str(APP_DIR / ".quota.lock"))

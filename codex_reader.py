@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import io
+import os
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+import zstandard
+from usage import Ledger, Report, build_report, read_index, folder_name
 import json
 import math
 import time
-from dataclasses import dataclass
-from datetime import datetime, date
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -47,6 +52,7 @@ class CodexQuotaSnapshot:
     today_sessions: int = 0
     snapshot_time: Optional[datetime] = None
     error: str = ""
+    report: Optional[Report] = None
 
 
 def _parse_iso_ts(ts_str: str) -> Optional[datetime]:
@@ -86,45 +92,71 @@ def _make_window(label: str, raw: Optional[dict], now_ts: float) -> Optional[Win
 
 @dataclass
 class SessionStats:
-    day: date
+    ledger: Ledger = field(default_factory=Ledger)
+    forked: bool = False
     offset: int = 0
-    total: int = 0
-    today_tokens: int = 0
     timestamp: Optional[datetime] = None
     limits: Optional[dict] = None
     modified: int = 0
     file_id: int = 0
 
 
+@contextmanager
+def open_log(path, offset):
+    with path.open("rb") as raw:
+        if path.suffix == ".zst":
+            with io.BufferedReader(zstandard.ZstdDecompressor().stream_reader(raw)) as stream:
+                yield stream
+        else:
+            raw.seek(offset)
+            yield raw
+
+
 class QuotaReader:
     """Cache counters only. Read appended complete JSONL lines on subsequent polls."""
 
     def __init__(self, sessions_dir: Optional[Path] = None):
-        self.base = sessions_dir or Path.home() / ".codex" / "sessions"
+        root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        self.base = Path(sessions_dir) if sessions_dir else root / "sessions"
         self.cache: dict[Path, SessionStats] = {}
 
-    def _scan(self, path, stat, today):
+    def _scan(self, path, stat):
         state = self.cache.get(path)
-        if (state is None or state.day != today or stat.st_ino != state.file_id
-                or stat.st_size < state.offset
-                or (stat.st_size == state.offset and stat.st_mtime_ns != state.modified)):
-            state = SessionStats(today, file_id=stat.st_ino)
-            self.cache[path] = state
-        if stat.st_size == state.offset:
-            return state
-        with path.open("rb") as stream:
-            stream.seek(state.offset)
+        compressed = path.suffix == ".zst"
+        if state and state.file_id == stat.st_ino:
+            if stat.st_size == state.offset and stat.st_mtime_ns == state.modified:
+                return state
+            if compressed or stat.st_size <= state.offset:
+                state = None
+        else:
+            state = None
+        if state is None:
+            state = SessionStats(file_id=stat.st_ino)
+        with open_log(path, state.offset) as stream:
             for line in stream:
                 if not line.endswith(b"\n"):
                     break
                 state.offset += len(line)
-                if b'"token_count"' not in line:
+                head = line[:256]
+                if b'"token_count"' not in head and b'"turn_context"' not in head and b'"session_meta"' not in head:
                     continue
                 try:
                     obj = json.loads(line)
                 except (ValueError, UnicodeError):
                     continue
-                if not isinstance(obj, dict) or obj.get("type") != "event_msg":
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("type") in ("turn_context", "session_meta"):
+                    meta = obj.get("payload")
+                    if isinstance(meta, dict):
+                        if meta.get("forked_from_id"):
+                            state.forked = True
+                        if meta.get("model"):
+                            state.ledger.model = str(meta["model"])
+                        if meta.get("cwd"):
+                            state.ledger.project = folder_name(meta["cwd"])
+                    continue
+                if obj.get("type") != "event_msg":
                     continue
                 event = obj.get("payload")
                 if not isinstance(event, dict) or event.get("type") != "token_count":
@@ -136,47 +168,53 @@ class QuotaReader:
                 usage = info.get("total_token_usage") if isinstance(info, dict) else None
                 total = usage.get("total_tokens") if isinstance(usage, dict) else None
                 if isinstance(total, int) and total >= 0:
-                    # Counters are cumulative per conversation, including earlier days.
-                    delta = total - state.total if total >= state.total else total
-                    if stamp.date() == today:
-                        state.today_tokens += delta
-                    state.total = total
+                    state.ledger.add(usage, stamp.date(), info.get("last_token_usage") if state.forked else None)
                 limits = event.get("rate_limits")
                 if not isinstance(limits, dict) or limits.get("limit_id") not in (None, "codex"):
                     continue
+                state.ledger.sample(_make_window("5 小时", limits.get("primary"), stamp.timestamp()), stamp.timestamp())
                 if state.timestamp and stamp < state.timestamp:
                     continue
                 if any(_make_window(key, limits.get(key), stamp.timestamp())
                        for key in ("primary", "secondary")):
                     state.timestamp = stamp
                     state.limits = limits
+        if compressed:
+            state.offset = stat.st_size
         state.modified = stat.st_mtime_ns
+        self.cache[path] = state
         return state
 
     def read(self) -> CodexQuotaSnapshot:
-        if not self.base.is_dir():
-            return CodexQuotaSnapshot(False, error="未找到 Codex 会话目录")
         now = datetime.now().astimezone()
-        files = []
-        for path in self.base.rglob("*.jsonl"):
-            try:
-                files.append((path, path.stat()))
-            except OSError:
-                continue
-        files.sort(key=lambda pair: pair[1].st_mtime, reverse=True)
+        root = self.base.parent
         result = CodexQuotaSnapshot(False)
-        for path, stat in files:
-            if result.snapshot_time and stat.st_mtime < min(
-                result.snapshot_time.timestamp(), now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-            ):
-                break
+        files, ledgers = {}, {}
+        issues = 0
+        folders = [self.base]
+        if self.base.name == "sessions":
+            folders.append(root / "archived_sessions")
+        for folder in folders:
+            for path in folder.rglob("*.jsonl*"):
+                if not path.name.endswith((".jsonl", ".jsonl.zst")):
+                    continue
+                try:
+                    stat = path.stat()
+                except OSError:
+                    issues += 1
+                    continue
+                uid = path.name.split(".jsonl")[0][-36:]
+                if uid not in files or stat.st_mtime_ns > files[uid][1].st_mtime_ns:
+                    files[uid] = (path, stat)
+        live = {path for path, _ in files.values()}
+        self.cache = {p: s for p, s in self.cache.items() if p in live}
+        for uid, (path, stat) in files.items():
             try:
-                state = self._scan(path, stat, now.date())
-            except OSError:
+                state = self._scan(path, stat)
+            except (OSError, zstandard.ZstdError):
+                issues += 1
                 continue
-            if state.today_tokens:
-                result.today_sessions += 1
-                result.today_tokens += state.today_tokens
+            ledgers[uid] = state.ledger
             if not state.timestamp or (result.snapshot_time and state.timestamp <= result.snapshot_time):
                 continue
             limits = state.limits
@@ -185,6 +223,10 @@ class QuotaReader:
             result.primary = _make_window("5 小时", limits.get("primary"), now.timestamp())
             result.secondary = _make_window("每周", limits.get("secondary"), now.timestamp())
             result.available = True
+        result.report = build_report(now.date(), read_index(root), ledgers, result.primary, issues)
+        today = result.report.select(1)
+        result.today_tokens = today.total
+        result.today_sessions = len(today.sessions)
         if not result.available:
             result.error = "等待 Codex 写入额度记录"
         return result
@@ -195,6 +237,8 @@ def read_codex_quota(sessions_dir: Optional[Path] = None) -> CodexQuotaSnapshot:
 
 
 def format_tokens(n: int) -> str:
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.2f}B"
     if n >= 1_000_000:
         return f"{n / 1_000_000:.2f}M"
     if n >= 1_000:

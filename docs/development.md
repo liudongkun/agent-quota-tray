@@ -24,3 +24,16 @@ py -3.12 -m venv .venv
 ```
 
 右键生成的 `CodexQuota.exe` 可将它固定到任务栏。
+
+## 验证与构建 Windows x64 便携版
+
+在项目根目录、已激活的 Python 3.12 虚拟环境中执行。
+
+```powershell
+python -m unittest test_usage test_usage_page
+python -m pip install pyinstaller
+python -m PyInstaller --windowed --onedir --noupx --name AIQuota --icon quota.ico --add-data "assets/brands;assets/brands" --hidden-import zstandard.backend_c app.py
+python -m PyInstaller --onefile --console --noupx --distpath dist/AIQuota --name ClaudeStatus --icon quota.ico claude_status.py
+```
+
+发布时一并保留图标许可和依赖许可，附上离线使用指南。请从干净的构建目录打包，避免包含运行后的配置和锁文件。

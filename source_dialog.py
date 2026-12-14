@@ -133,6 +133,8 @@ class SourceDialog(QDialog):
             python = Path(sys.executable).with_name("python.exe").as_posix()
             adapter = Path(__file__).with_name("claude_status.py").as_posix()
             command = f'"{python}" "{adapter}"'
+            if getattr(sys, "frozen", False):
+                command = '"' + Path(sys.executable).with_name("ClaudeStatus.exe").as_posix() + '"'
             prefix = command + " --forward | "
             if previous == command or previous.startswith(prefix):
                 action = "解除"
