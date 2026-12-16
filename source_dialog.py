@@ -208,7 +208,7 @@ class SourceDialog(QDialog):
     def rescan(self):
         self.controller.scan_sources()
         self.reload()
-        self.message.setText("已重新识别本机客户端，额度正在刷新。")
+        self.message.setText("正在识别本地订阅并刷新额度…")
 
     def open_login(self):
         exe = shutil.which("arkcli.exe") or shutil.which("arkcli.cmd")

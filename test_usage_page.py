@@ -68,6 +68,8 @@ class InlineUsageTest(unittest.TestCase):
         panel.show()
         panel.set_face(True)
         page = panel.usage_page
+        self.assertEqual(page.sources["codex"].accessibleName(),"ChatGPT")
+        self.assertEqual(panel.rows[0].name,"Codex")
         for key,title in [("gemini","Antigravity"), ("b","¥10"), ("a","¥20")]:
             page.sources[key].click()
             self.assertEqual(page.summary.text(),title)

@@ -54,8 +54,9 @@ class TaskbarDock:
             if band.right() == self.reserved_edge and bar.right() > band.right():
                 resize_band(self.band, bar.right() - band.left() + 1, band.height())
         self.band = self.bar = self.host = self.button = self.reserved_edge = None
+        self.anchor = QRect()
 
-    def place(self, widget):
+    def _layout(self, widget):
         host = user.FindWindowW("Shell_TrayWnd", None)
         if not host:
             return False
@@ -64,10 +65,10 @@ class TaskbarDock:
         band = user.FindWindowExW(bar, None, "MSTaskSwWClass", None) if bar else None
         if not band or not tray:
             return False
-        if self.band and (band != self.band or host != self.host):
-            self.release()
         outer, area, tasks, notify = map(bounds, (host, bar, band, tray))
         screen = QApplication.primaryScreen()
+        if not screen:
+            return False
         scale = screen.devicePixelRatio()
         width = round(widget.width() * scale)
         height = round(widget.height() * scale)
@@ -76,6 +77,19 @@ class TaskbarDock:
                 or abs(area.right() + 1 - notify.left()) > gap
                 or area.width() < width + 4 * gap + 120
                 or abs(tasks.right() - area.right()) > gap and tasks.right() != self.reserved_edge):
+            return False
+        return host, bar, band, outer, area, tasks, screen, scale, width, height, gap
+
+    def supported(self, widget):
+        return bool(self._layout(widget))
+
+    def place(self, widget):
+        layout = self._layout(widget)
+        if not layout:
+            return False
+        host, bar, band, outer, area, tasks, screen, scale, width, height, gap = layout
+        if self.band and (band != self.band or host != self.host):
+            self.release()
             return False
         left = area.right() + 1 - gap - width
         top = outer.top() + (outer.height() - height) // 2

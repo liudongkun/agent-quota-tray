@@ -1,8 +1,9 @@
 """Inline statistics inside the quota flyout. No separate top-level windows."""
-from datetime import datetime, timedelta
+from datetime import timedelta
 from brands import brand, logo, compact
 from PyQt5.QtCore import QSize
-from PyQt5.QtWidgets import QProgressBar, QSizePolicy
+from PyQt5.QtWidgets import QSizePolicy
+from quota_display import QuotaTrack, meter
 
 from PyQt5.QtCore import Qt, QRectF, QVariantAnimation, QEasingCurve
 from PyQt5.QtGui import QColor, QPainter
@@ -152,6 +153,8 @@ class UsagePage(QWidget):
         self.setCursor(Qt.ArrowCursor)
         self.hide()
         self.period, self.mode, self.group = 2,0,0
+        self.last_uid = None
+        self.preferences = {}
         self.prices = {}
         self.model = ""
         layout = column(self)
@@ -191,10 +194,7 @@ class UsagePage(QWidget):
             pair.addStretch()
             pair.addWidget(value)
             extra.addLayout(pair)
-            bar = QProgressBar()
-            bar.setRange(0,1000)
-            bar.setFixedHeight(5)
-            bar.setTextVisible(False)
+            bar = QuotaTrack(panel)
             extra.addWidget(bar)
             self.metrics.append((title,value,bar))
         extra.addStretch()
@@ -204,7 +204,8 @@ class UsagePage(QWidget):
         self.other.hide()
         self.pages = QStackedWidget()
         content.addWidget(self.pages,1)
-        self.nav = tabs(layout,["趋势","热力图","排行","估价"],self.choose)
+        self.nav = tabs(layout,["趋势","热力图","排行","估价","额度"],self.choose)
+        self.account = self.nav.pop()
         self.nav[1].setToolTip("按日查看，最多显示最近 52 周")
         chart = QWidget()
         self.pages.addWidget(chart)
@@ -284,8 +285,6 @@ class UsagePage(QWidget):
             QPushButton {{color:{p.muted}; border:0; border-radius:5px; height:24px; font-size:12px;}}
             QPushButton:hover {{background:{p.line};}}
             QPushButton:checked {{background:{fill};color:{p.accent};font-weight:bold;}}
-            QProgressBar {{background:{p.line};border:0;border-radius:2px;}}
-            QProgressBar::chunk {{background:{"#3477e1" if p.light else "#78adff"};border-radius:2px;}}
             QTableWidget {{border:0;selection-background-color:{fill};selection-color:{p.ink};}}
             QDoubleSpinBox {{border:1px solid {p.line};border-radius:4px;padding:3px;}}
             QScrollBar:vertical {{width:5px; background:transparent;}}
@@ -303,7 +302,7 @@ class UsagePage(QWidget):
             self.services["codex"] = None
         if self.selected not in self.services:
             self.selected = next(iter(self.services))
-        signature = (self.panel.light,tuple((uid,brand(r),compact(r)) if r else (uid,"codex","Codex")
+        signature = (self.panel.light,tuple((uid,brand(r),"ChatGPT" if brand(r)=="codex" else compact(r)) if r else (uid,"codex","ChatGPT")
                                              for uid,r in self.services.items()))
         if self.signature != signature:
             self.signature = signature
@@ -314,7 +313,7 @@ class UsagePage(QWidget):
                 b = QPushButton()
                 b.setCheckable(True)
                 b.setCursor(Qt.PointingHandCursor)
-                b.setToolTip(title)
+                b.setToolTip("ChatGPT · 仅统计本机 Codex 会话" if key=="codex" else title)
                 b.setAccessibleName(title)
                 b.setIcon(logo(key,self.panel.light))
                 b.setIconSize(QSize(16,16))
@@ -353,7 +352,9 @@ class UsagePage(QWidget):
             active = (i<len(details)) if balance else True
             title.setVisible(active)
             value.setVisible(active)
-            bar.setVisible(not balance and bool(win) and not win.expired)
+            bar.setVisible(not balance)
+            title.setToolTip("")
+            value.setToolTip("")
             if not active:
                 continue
             if balance:
@@ -361,16 +362,13 @@ class UsagePage(QWidget):
                 value.setText(details[i][1])
             else:
                 period = ("5 小时","每周")[i]
-                if win and not win.expired:
-                    title.setText(f"{period}剩余   {win.remaining_percent:g}%")
-                    bar.setValue(round(win.remaining_percent*10))
-                    value.setText(win.reset_countdown()+" 后重置" if win.resets_at else "暂无重置时间")
-                    value.setToolTip(datetime.fromtimestamp(win.resets_at).strftime("%Y/%m/%d %H:%M")
-                                     if win.resets_at else "")
-                else:
-                    title.setText(period)
-                    value.setText("等待更新" if win else "暂无数据")
-                    value.setToolTip("")
+                view = meter(win,row.name)
+                bar.set_meter(view)
+                title.setText(f"{period}   {view.label}")
+                active_reset = win and win.resets_at and view.state != "pending"
+                value.setText(win.reset_countdown()+" 后重置" if active_reset else view.note)
+                title.setToolTip(view.hint)
+                value.setToolTip(view.hint)
         self.info.setText("仅提供余额，暂无 Token 明细" if balance else "仅提供周期额度，暂无 Token 明细")
 
     def period_changed(self, i):
@@ -379,36 +377,62 @@ class UsagePage(QWidget):
 
     def choose(self, i):
         self.mode = i
+        self.preferences[self.selected] = (self.period,i)
         self.scroll.verticalScrollBar().setValue(0)
         self.refresh()
 
     def refresh(self):
         row = self.sync_services()
-        codex = row is None or brand(row) == "codex"
-        for b in self.nav + self.ranges:
-            b.setVisible(codex)
-        self.other.setVisible(not codex)
-        if not codex:
+        key = brand(row) if row else "codex"
+        codex = key == "codex"
+        snap = self.panel.snap
+        report = snap.report if codex else snap.providers.get(key)
+        if self.last_uid != self.selected:
+            self.period, self.mode = self.preferences.get(self.selected,(2 if codex else 3,0))
+            self.last_uid = self.selected
+            self.scroll.verticalScrollBar().setValue(0)
+        show_stats = codex or bool(report and report.total)
+        detail = not show_stats or self.mode == 4
+        self.account.setVisible(not codex and show_stats)
+        self.account.setChecked(detail)
+        self.account.setText("余额" if key == "deepseek" else "额度")
+        self.groups[1].setText("项目" if codex else "来源")
+        for b in self.nav:
+            b.setVisible(show_stats)
+            b.setChecked(False)
+        for b in self.ranges:
+            b.setVisible(not detail)
+        self.other.setVisible(detail)
+        if detail:
             self.pages.hide()
             self.other_service(row)
+            if key in ("deepseek","gemini"):
+                if show_stats:
+                    self.info.setText("Token 按本机服务汇总，余额按当前账户显示" if key=="deepseek"
+                                      else "趋势和排行来自本机 Antigravity 会话")
+                elif report is None or report.issues:
+                    self.info.setText("本机用量记录暂不可读")
+                else:
+                    self.info.setText("尚未找到本机 Token 记录")
             return
         for buttons,selected in [(self.ranges,self.period),(self.nav,self.mode),(self.groups,self.group)]:
             for i,b in enumerate(buttons):
                 b.setChecked(i==selected)
-        snap = self.panel.snap
-        self.pages.setVisible(bool(snap.report))
-        if not snap.report:
+        self.pages.setVisible(bool(report))
+        if not report:
             self.summary.setText(snap.error or "正在读取本机记录…")
             self.subtitle.clear()
             return
         span = (1,7,30,0)[self.period]
-        r = self.current = snap.report.select(span)
+        r = self.current = report.select(span)
         self.pages.setCurrentIndex(max(0,self.mode-1))
         self.summary.setText(f"{r.total:,}  tokens")
         n = len(r.daily)
         avg = fmt(round(r.parts[0]/n)) if n else "—"
-        self.subtitle.setText(f"{len(r.sessions)} 个会话  ·  活跃 {n} 天  ·  日均 {avg}  ·  累计 {fmt(snap.report.total)}")
-        note = "本机 Codex，日均仅含有明细的活跃日。"
+        self.subtitle.setText(f"{len(r.sessions)} 个会话  ·  活跃 {n} 天  ·  日均 {avg}  ·  累计 {fmt(report.total)}")
+        note = {"codex":"ChatGPT · 仅本机 Codex 会话，不含网页版聊天。日均仅含有明细的活跃日。",
+                "gemini":"仅统计本机 Antigravity 中可识别的 Gemini 调用，含缓存。",
+                "deepseek":"本机跨账户汇总，非单个 Key。CC Switch 按请求日，Hermes 按会话开始日。"}[key]
         if r.unknown:
             note += f" {r.unknown:,} 仅有累计记录。"
         if not r.indexed:
@@ -426,7 +450,15 @@ class UsagePage(QWidget):
             _,inp,cached,out,reason = r.parts
             rate = f"{cached/inp:.1%}" if inp else "—"
             self.parts.setText(f"输入 {fmt(inp)}     输出 {fmt(out)}     缓存命中 {rate}")
-            self.detail.setText(f"输入含缓存 {fmt(cached)}    ·    输出含推理 {fmt(reason)}")
+            why = "推理未单列" if key == "deepseek" and not reason else "输出含推理 "+fmt(reason)
+            self.detail.setText(f"输入含缓存 {fmt(cached)}    ·    {why}")
+            if not codex:
+                label = "本机 Antigravity · Gemini" if key=="gemini" else "本机 DeepSeek · 跨账户汇总"
+                if not r.total:
+                    label = "本期无记录，点「全部」查看历史"
+                self.speed.setText(label + (" · 部分记录未读" if r.issues else ""))
+                self.speed.setToolTip(note)
+                return
             speed = r.prediction.replace("分钟每小时消耗 ", "分钟 · ").replace(" 个百分点", "%/h").replace("  ·  ", " · ")
             self.speed.setText(self.speed.fontMetrics().elidedText("5h  "+speed,Qt.ElideRight,303))
             self.speed.setToolTip(r.prediction)

@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import (
     QActionGroup,
     QApplication,
     QToolButton,
+    QToolTip,
     QMenu,
     QSystemTrayIcon,
     QWidget,
@@ -27,10 +28,12 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 from antigravity_reader import read_antigravity
 from taskbar import TaskbarDock
-from sources import Reading, SourceWorker, discover
+from sources import Reading, SourceWorker, discover, PlanScan, auto_plans
 from source_dialog import SourceDialog
 from usage_page import UsagePage, Flip
+from quota_display import meter, paint_track
 from brands import paint_logo, compact
+from provider_usage import ProviderUsage
 from codex_reader import CodexQuotaSnapshot, WindowQuota, format_tokens, QuotaReader
 
 APP_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
@@ -53,13 +56,18 @@ def status_color(remaining: float) -> str:
         return "#4ade80"  # crisp green matching preview
     if remaining >= 20:
         return "#facc15"  # warm amber matching preview
-    return "#f87171"  # red
+    return "#fb923c" if remaining > 0 else "#f87171"
 
 
-def make_tray_icon(remaining: Optional[float]) -> QIcon:
+def make_tray_icon(win) -> QIcon:
     icon = QIcon()
-    accent = QColor(status_color(remaining) if remaining is not None else "#a1a1aa")
-    text = f"{int(round(remaining))}" if remaining is not None else "--"
+    view = meter(win)
+    text = view.label.rstrip("%") if win else "--"
+    if view.state == "pending":
+        text = "待"
+        accent = QColor("#81d9b5")
+    else:
+        accent = QColor(status_color(win.remaining_percent) if win else "#a1a1aa")
 
     for size in (16, 24, 32, 48, 64):
         pm = QPixmap(size, size)
@@ -74,8 +82,8 @@ def make_tray_icon(remaining: Optional[float]) -> QIcon:
         p.fillPath(path, accent)
 
         px_size = int(size * (0.44 if len(text) >= 3 else 0.54))
-        font = QFont("Segoe UI")
-        font.setPixelSize(max(8, px_size))
+        font = QFont("Microsoft YaHei UI" if text == "待" else "Segoe UI")
+        font.setPixelSize(max(8, int(size*.66) if text=="待" else px_size))
         font.setBold(True)
         p.setFont(font)
         p.setPen(QColor("#09090b"))
@@ -166,7 +174,7 @@ def snap_point(point, size, enabled=True):
 
 
 def percent(win):
-    return f"{win.remaining_percent:.0f}%" if win and not win.expired else "—"
+    return meter(win).label
 
 
 def draw_text(p, rect, label, color, size=12, bold=False, align=Qt.AlignLeft):
@@ -201,7 +209,7 @@ class QuotaFlyoutWidget(QWidget):
         self.buttons = {}
         tools = [
             ("add", "\ue710", "添加和管理监控项"),
-            ("refresh", "\ue72c", "立即刷新全部额度"),
+            ("refresh", "\ue72c", "识别本地订阅并刷新额度"),
             ("usage", "\ue9d2", "用量统计与趋势"),
             ("pin", "\ue718", "固定面板"),
             ("snap", "\ue8a7", "吸附到屏幕边缘"),
@@ -217,6 +225,8 @@ class QuotaFlyoutWidget(QWidget):
             button.setGeometry(136 + index * 30, 10, 27, 27)
             button.setCheckable(key in ("pin", "snap"))
             self.buttons[key] = button
+        self.meter_hints = []
+        self.scan_status = ""
         self.on_usage = False
         self.usage_page = UsagePage(self)
         self.flip = Flip(self)
@@ -272,24 +282,28 @@ class QuotaFlyoutWidget(QWidget):
         self.ag_time = datetime.now().strftime("%H:%M") if not error else ""
         self.update()
 
-    def draw_meter(self, p, x, y, win, color):
-        label = percent(win)
-        draw_text(p, (x, y, 104, 21), label, self.ink, 15, True)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(self.line))
-        p.drawRoundedRect(QRectF(x, y + 24, 98, 4), 2, 2)
-        if not win or win.expired:
-            note = "待更新" if win else "暂无数据"
-        else:
-            p.setBrush(QColor("#dc6b39" if win.remaining_percent < 20 else color))
-            p.drawRoundedRect(QRectF(x, y + 24, 0.98 * win.remaining_percent, 4), 2, 2)
-            note = "暂无重置时间"
-            if win.resets_at:
-                at = datetime.fromtimestamp(win.resets_at)
-                note = at.strftime("%H:%M 重置" if at.date() == datetime.now().date() else "%m/%d %H:%M")
-        draw_text(p, (x, y + 31, 110, 18), note, self.muted, 11)
+    def draw_meter(self, p, x, y, win, color, name):
+        view = meter(win, name)
+        ink = view.ink(self.light,self.ink)
+        draw_text(p, (x,y,104,21), view.label, ink, 13 if view.state=="pending" else 15, True)
+        paint_track(p, QRectF(x,y+24,98,4),view,self.light,color,self.line)
+        draw_text(p,(x,y+31,110,18),view.note,self.muted,11)
+        if view.hint:
+            self.meter_hints.append((QRectF(x,y,104,50).toRect(),view.hint))
+
+    def event(self, event):
+        if event.type() == QEvent.ToolTip and not self.on_usage:
+            for rect, hint in self.meter_hints:
+                if rect.contains(event.pos()):
+                    QToolTip.showText(event.globalPos(), hint, self, rect)
+                    return True
+            QToolTip.hideText()
+            event.ignore()
+            return True
+        return super().event(event)
 
     def paintEvent(self, event):
+        self.meter_hints.clear()
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         bg = QColor("#f8fbff" if self.light else "#151d29")
@@ -298,7 +312,7 @@ class QuotaFlyoutWidget(QWidget):
         p.setPen(QPen(QColor(self.line), 1))
         p.drawRoundedRect(QRectF(.5, .5, self.width()-1, self.height()-1), 14, 14)
         if self.on_usage:
-            draw_text(p, (17, 8, 115, 30), "用量统计", self.ink, 16, True)
+            draw_text(p, (17, 8, 115, 30), self.scan_status.split(" · ")[0] or "用量统计", self.ink, 12 if self.scan_status else 16, True)
             return
         draw_text(p, (17, 8, 115, 30), "剩余额度", self.ink, 16, True)
         snap = self.snap
@@ -330,8 +344,8 @@ class QuotaFlyoutWidget(QWidget):
             else:
                 colors = ("#0b987a", "#3477e1", "#965cc7") if self.light else ("#44d7ac", "#78adff", "#c697ff")
                 color = colors[i % len(colors)]
-                self.draw_meter(p, 126, y, row.short, color)
-                self.draw_meter(p, 239, y, row.week, color)
+                self.draw_meter(p, 126, y, row.short, color, row.name)
+                self.draw_meter(p, 239, y, row.week, color, row.name)
             y += 63
         if not self.rows:
             draw_text(p, (17, 80, 324, 40), "点击上方 ＋ 添加监控项", self.muted, 13, False, Qt.AlignCenter)
@@ -345,7 +359,7 @@ class QuotaFlyoutWidget(QWidget):
             footer = f"滚轮查看更多    {self.offset+1}–{self.offset+6} / {len(self.rows)}"
         elif not any(r.name.startswith("Codex") for r in self.rows):
             footer = f"{len(self.rows)} 个监控项"
-        draw_text(p, (17, bottom+5, 270, 26), footer, self.muted, 11)
+        draw_text(p, (17, bottom+5, 265, 26), self.scan_status or footer, self.accent if self.scan_status else self.muted, 11)
         draw_text(p, (283, bottom+5, 57, 26), self.ag_time, self.muted, 11, False, Qt.AlignRight)
 
     def fit_rows(self):
@@ -531,9 +545,8 @@ class TaskbarPillWidget(QWidget):
             draw_text(p, (6+shift, y, 77-shift, 16), name, color, 11, True)
             for x, label, win in ((83, "5h", windows[0]), (146, "周", windows[1])):
                 draw_text(p, (x, y, 17, 16), label, muted, 10)
-                warning = win and not win.expired and win.remaining_percent < 20
-                value_color = ("#b53314" if light else "#ff997f") if warning else ink
-                draw_text(p, (x+15, y, 37, 16), percent(win), value_color, 11, True, Qt.AlignRight)
+                view = meter(win)
+                draw_text(p, (x+15,y,37,16),view.short,view.ink(light,ink),11,True,Qt.AlignRight)
 
     def enterEvent(self, event) -> None:
         self._hovered = True
@@ -611,12 +624,19 @@ class RefreshWorker(QThread):
     def __init__(self):
         super().__init__()
         self.reader = QuotaReader()
+        self.providers = ProviderUsage()
+        self.keys = set()
 
     def run(self):
         try:
             snapshot = self.reader.read()
         except Exception as exc:
             snapshot = CodexQuotaSnapshot(False, error=f"读取失败 · {type(exc).__name__}")
+        for key in self.keys:
+            try:
+                snapshot.providers[key] = self.providers.read(key)
+            except (OSError, ValueError, RuntimeError):
+                snapshot.providers[key] = None
         self.ready.emit(snapshot)
 
 
@@ -650,6 +670,14 @@ class QuotaTrayApp:
         self.cfg = load_config()
         self.dialog = None
         self.detected = discover()
+        self.plans = {}
+        self.plan_scan = PlanScan()
+        self.plan_scan.ready.connect(self.finish_plans)
+        self.plan_note = ""
+        self.last_plan_scan = None
+        self.status_timer = QTimer()
+        self.status_timer.setSingleShot(True)
+        self.status_timer.timeout.connect(lambda: self.show_scan_status(""))
         self.readings = {}
         self.jobs = {}
         self.checked = {}
@@ -663,6 +691,12 @@ class QuotaTrayApp:
         self.worker = RefreshWorker()
         self.worker.ready.connect(self.render)
         self._resume_panel = False
+        self._syncing = False
+        self._closing = False
+        self._retry_dock = 0
+        self._mode_timer = QTimer()
+        self._mode_timer.setSingleShot(True)
+        self._mode_timer.timeout.connect(self.apply_mode)
         self.dock = TaskbarDock()
         self.mode = self.cfg.get("mode", "bar")
         if self.mode not in ("bar", "icon", "float"):
@@ -703,7 +737,7 @@ class QuotaTrayApp:
         self.act_reset_pos = QAction("重置面板和悬浮位置", self.menu)
         self.act_reset_pos.triggered.connect(self._on_reset_pos)
 
-        self.act_refresh = QAction("立即刷新", self.menu)
+        self.act_refresh = QAction("识别本地订阅并刷新", self.menu)
         self.act_refresh.triggered.connect(lambda: self.refresh(force=True))
 
         self.act_autostart = QAction("开机自启", self.menu)
@@ -787,7 +821,7 @@ class QuotaTrayApp:
         self.timer.start(REFRESH_INTERVAL_MS)
         self.refresh()
         self.sync_visibility()
-        if self._pinned:
+        if self._pinned and self.mode == "bar":
             self.show_flyout()
 
     def source_category(self, uid):
@@ -806,12 +840,17 @@ class QuotaTrayApp:
         for uid, plan in self.subscription_names().items():
             if uid in names and plan:
                 names[uid] += " · " + plan
+        names.update({uid:row.name for uid,row in auto_plans(self.plans,self.cfg).items()})
         names.update({spec["id"]: spec["name"] for spec in self.cfg.get("sources", [])})
         return names
 
     def slot_ids(self):
         names = self.source_names()
         visible = [uid for uid in names if uid not in self.cfg.get("hidden", [])]
+        if "claude" in visible:
+            cl = self.readings.get("claude")
+            if not cl or not (cl.short or cl.week):
+                visible.remove("claude")
         default = (visible + ["", ""])[:2]
         selected = self.cfg.get("slots", default)
         if "third" in selected:
@@ -836,8 +875,6 @@ class QuotaTrayApp:
         self.dialog = None
 
     def scan_sources(self):
-        self.detected = discover()
-        self.apply_sources()
         self.refresh(force=True)
 
     def apply_sources(self):
@@ -878,13 +915,14 @@ class QuotaTrayApp:
         self.readings["gemini"] = Reading("Antigravity", plans_by_id["gemini"] or "套餐待确认", self.ag_groups.get("gemini-5h"),
                                           self.ag_groups.get("gemini-weekly"), error=self.ag_error)
         names = self.source_names()
+        self.readings.update(auto_plans(self.plans,self.cfg))
         visible = {}
         kinds = {spec["id"]:spec["kind"] for spec in self.cfg.get("sources", [])}
         for uid, title in names.items():
             if uid in self.cfg.get("hidden", []):
                 continue
             row = self.readings.get(uid, Reading(title, "", error="读取中…"))
-            if uid == "claude" and not any(w and not w.expired for w in (row.short, row.week)):
+            if uid == "claude" and not (row.short or row.week):
                 continue
             row.uid = uid
             row.provider = kinds.get(uid,uid)
@@ -923,7 +961,7 @@ class QuotaTrayApp:
         self.pill.setToolTip(tooltip)
         self.button.setToolTip(tooltip)
         icon_value = selected[0].short if selected else None
-        self.tray.setIcon(make_tray_icon(icon_value.remaining_percent if icon_value and not icon_value.expired else None))
+        self.tray.setIcon(make_tray_icon(icon_value if selected and not selected[0].error else None))
         if self.flyout.isVisible():
             self.position_flyout()
 
@@ -973,6 +1011,10 @@ class QuotaTrayApp:
                 self.save_panel_position(snap_point(self.flyout.pos(), self.flyout.size()))
 
     def cleanup(self):
+        self._closing = True
+        self._mode_timer.stop()
+        self.timer.stop()
+        self.scan_timer.stop()
         self.theme_timer.stop()
         self.z_timer.stop()
         self.button.hide()
@@ -980,26 +1022,55 @@ class QuotaTrayApp:
         self.tray.hide()
 
     def change_mode(self, action):
-        self.mode = action.data()
-        self.cfg["mode"] = self.mode
-        save_config(self.cfg)
-        self.button.hide()
-        self.dock.release()
+        # Let Qt finish the menu / mouse callback before changing native windows.
+        self._mode_timer.start(0)
+
+    def apply_mode(self):
+        action = self.modes.checkedAction()
+        if self._closing or not action:
+            return
+        requested = action.data()
+        self._resume_panel = False
+        if self.flyout.isVisible():
+            self.hide_flyout()
+        if self.mode != requested:
+            self.mode = requested
+            self.cfg["mode"] = requested
+            save_config(self.cfg)
+        self._retry_dock = 0
         self.sync_visibility()
-        self.position_flyout()
 
     def sync_visibility(self):
-        docked = self.mode == "bar" and self.dock.place(self.button)
-        if docked:
-            if not self.button.isVisible():
-                self.button.show()
-                self.dock.place(self.button)
-                self.button.match_taskbar()
-                self.button.update()
-        else:
+        if self._closing or self._syncing or self._mode_timer.isActive():
+            return
+        self._syncing = True
+        try:
+            self._sync_windows()
+        finally:
+            self._syncing = False
+
+    def _sync_windows(self):
+        docked = False
+        if self.mode == "bar" and time.monotonic() >= self._retry_dock:
+            # Shell_NotifyIcon can block while SetParent joins our input queue
+            # to Explorer. Remove the tray icon BEFORE parenting, then remeasure.
+            if not self.tray.isVisible() or self.dock.supported(self.button):
+                if self.tray.isVisible():
+                    self.tray.hide()
+                docked = self.dock.place(self.button)
+                if docked and not self.button.isVisible():
+                    self.button.show()
+                    docked = self.dock.place(self.button)
+                    if docked:
+                        self.button.match_taskbar()
+                        self.button.update()
+            if not docked:
+                self._retry_dock = time.monotonic() + 5
+        if not docked:
             self.button.hide()
             self.dock.release()
-        self.tray.setVisible(not docked)
+            if not self.tray.isVisible():
+                self.tray.show()
         full = fullscreen_on_monitor(self.button if docked else self.pill)
         self.pill.setVisible(self.mode == "float" and not full)
         if full and self.flyout.isVisible():
@@ -1023,9 +1094,12 @@ class QuotaTrayApp:
     def position_flyout(self) -> None:
         if self.flyout.drag_offset is not None:
             return
-        anchor = self.dock.anchor if self.button.isVisible() else self.tray.geometry()
         if self.mode == "float":
             anchor = self.pill.geometry()
+        elif self.button.isVisible():
+            anchor = self.dock.anchor
+        else:
+            anchor = self.tray.geometry()
         x, y = self.cfg.get("panel_x"), self.cfg.get("panel_y")
         custom = isinstance(x, int) and isinstance(y, int)
         point = QPoint(x, y) if custom else anchor.center()
@@ -1100,14 +1174,74 @@ class QuotaTrayApp:
         set_autostart(checked)
         self.act_autostart.setChecked(is_autostart_enabled())
 
+    def show_scan_status(self, text):
+        self.flyout.scan_status = text
+        self.flyout.update()
+
+    def finish_plans(self, rows, message):
+        self.plan_note = message
+        if rows is not None:
+            self.plans = rows
+        else:
+            for row in self.plans.values():
+                row.error = message
+                row.short = row.week = None
+        self.render_rows()
+        if self.dialog:
+            self.dialog.reload()
+
+    def scan_result(self):
+        if (self.worker.isRunning() or self.ag_worker.isRunning() or self.plan_scan.isRunning()
+                or "claude" in self.jobs):
+            QTimer.singleShot(150, self.scan_result)
+            return
+        valid = sum(not row.error and any(w for w in (row.short,row.week))
+                    for row in self.flyout.rows[:self.flyout.plan_count])
+        notes = [f"已识别订阅 {valid} 项"]
+        if "claude" in self.detected and "claude" not in self.cfg.get("hidden", []):
+            if not any(row.uid == "claude" for row in self.flyout.rows):
+                notes.append("Claude 请在＋中接入状态栏")
+        if self.plan_note:
+            notes.append(self.plan_note)
+        if "gemini" in self.detected and self.ag_error and "gemini" not in self.cfg.get("hidden", []):
+            notes.append(self.ag_error)
+        message = " · ".join(notes)
+        self.show_scan_status(self.flyout.fontMetrics().elidedText(message,Qt.ElideRight,260))
+        self.flyout.buttons["refresh"].setToolTip("识别本地订阅并刷新额度\n"+message)
+        if self.dialog:
+            self.dialog.message.setText(message)
+        self.status_timer.start(4500)
+        self.act_refresh.setEnabled(True)
+        self.flyout.buttons["refresh"].setEnabled(True)
+
     def refresh(self, force=False) -> None:
+        if force:
+            if not self.act_refresh.isEnabled():
+                return
+            self.act_refresh.setEnabled(False)
+            self.flyout.buttons["refresh"].setEnabled(False)
+            self.status_timer.stop()
+            self.show_scan_status("识别订阅中…")
+            self.detected = discover()
+            self.render_rows()
+            if self.dialog:
+                self.dialog.reload()
+            QTimer.singleShot(200, self.scan_result)
+        if (force or self.last_plan_scan is None or time.monotonic()-self.last_plan_scan >= 300):
+            if not self.plan_scan.isRunning():
+                self.last_plan_scan = time.monotonic()
+                self.plan_scan.start()
         self.poll_sources(force)
         active = set(self.detected).difference(self.cfg.get("hidden", []))
         if "gemini" in active and not self.ag_worker.isRunning() and (force or time.monotonic() - self.last_ag >= 60):
             self.last_ag = time.monotonic()
-            self.flyout.buttons["refresh"].setEnabled(False)
             self.ag_worker.start()
         if not self.worker.isRunning():
+            keys = {"gemini"} if "gemini" in active else set()
+            if any(spec["kind"] == "deepseek" and spec["id"] not in self.cfg.get("hidden", [])
+                   for spec in self.cfg.get("sources", [])):
+                keys.add("deepseek")
+            self.worker.keys = keys
             self.worker.start()
 
     def render(self, snap: CodexQuotaSnapshot) -> None:
@@ -1116,10 +1250,9 @@ class QuotaTrayApp:
 
     def render_ag(self, groups, error, plan):
         self.ag_plan = plan
-        self.flyout.buttons["refresh"].setEnabled(True)
         self.ag_groups, self.ag_error = groups, error
         self.flyout.update_ag(groups, error)
-        self.flyout.buttons["refresh"].setToolTip(error or "刷新额度 · 上次读取 " + datetime.now().strftime("%H:%M:%S"))
+        self.flyout.buttons["refresh"].setToolTip("识别本地订阅并刷新额度" + (" · " + error if error else ""))
         self.render_rows()
 
 
@@ -1165,6 +1298,7 @@ def main() -> int:
     result = app.exec_()
     controller.worker.wait()
     controller.ag_worker.wait()
+    controller.plan_scan.wait()
     for job in controller.jobs.values():
         job.wait()
     controller.tray.hide()

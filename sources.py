@@ -41,9 +41,13 @@ class Reading:
 def discover():
     home = Path.home()
     found = {}
-    if (home / ".codex/sessions").is_dir() or shutil.which("codex"):
+    root = Path(os.environ.get("CODEX_HOME") or home / ".codex")
+    if ((root / "sessions").is_dir() or (root / "archived_sessions").is_dir()
+            or any(root.glob("state_*.sqlite")) or shutil.which("codex")):
         found["codex"] = "Codex"
-    if (home / ".gemini/antigravity").is_dir() or (home / "AppData/Roaming/Antigravity").exists():
+    roaming = Path(os.environ.get("APPDATA") or home / "AppData/Roaming")
+    if ((home / ".gemini/antigravity").is_dir() or (roaming / "Antigravity").exists()
+            or (home / ".gemini/antigravity-cli/conversations").is_dir()):
         found["gemini"] = "Antigravity"
     if (claude_folder().is_dir() or shutil.which("claude")) and native_claude():
         found["claude"] = "Claude Code"
@@ -146,23 +150,75 @@ def parse_response(spec, data):
     return result
 
 
+def ark_executable():
+    # The release may be started in Downloads. Never launch a CLI from the working directory.
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        root = Path(folder.strip('"'))
+        if not root.is_absolute() or root == Path.cwd():
+            continue
+        for name in ("arkcli.exe", "arkcli.cmd"):
+            candidate = root / name
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def ark_query(exe, *args):
+    env = dict(os.environ, ARKCLI_NO_UPDATE_NOTIFIER="1")
+    task = subprocess.run([exe, *args, "--format", "json"], env=env, timeout=12,
+                          capture_output=True, stdin=subprocess.DEVNULL,
+                          creationflags=subprocess.CREATE_NO_WINDOW)
+    if task.returncode:
+        if args == ("auth", "status") and b"auth login" in (task.stderr+task.stdout).lower():
+            return {"logged_in":False}
+        raise ValueError("arkcli failed")
+    response = json.loads(task.stdout)
+    return response.get("data", response)
+
+
 def ark_plan(spec):
-    exe = shutil.which("arkcli.exe") or shutil.which("arkcli.cmd")
+    exe = ark_executable()
     if not exe:
         return Reading(spec["name"], "火山方舟", error="未安装 arkcli")
-    env = dict(os.environ, ARKCLI_NO_UPDATE_NOTIFIER="1", ARKCLI_CALLER_TYPE="ai_agent",
-               ARKCLI_CALLER_NAME="codex", ARKCLI_SKILL_NAME="arkcli-usage")
-    def run(*args):
-        task = subprocess.run([exe, *args, "--format", "json"], env=env, timeout=15,
-                              capture_output=True, stdin=subprocess.DEVNULL,
-                              creationflags=subprocess.CREATE_NO_WINDOW)
-        if task.returncode:
-            return {}
-        response = json.loads(task.stdout)
-        return response.get("data", response)
-    if not run("auth", "status").get("logged_in"):
+    if not ark_query(exe, "auth", "status").get("logged_in"):
         return Reading(spec["name"], "火山方舟", error="请重新登录 arkcli")
-    return parse_response(spec, run("usage", "plan", "--product", spec["kind"]))
+    return parse_response(spec, ark_query(exe, "usage", "plan", "--product", spec["kind"]))
+
+
+def discover_plans():
+    exe = ark_executable()
+    if not exe:
+        return {}, ""
+    if not ark_query(exe, "auth", "status").get("logged_in"):
+        return {}, "方舟未登录"
+    data = ark_query(exe, "usage", "plan")
+    found = {}
+    for item in data["items"]:
+        kind = item.get("product")
+        if kind not in PRODUCTS or not item.get("subscribed"):
+            continue
+        spec = {"name": PRODUCTS[kind], "kind": kind}
+        try:
+            found[kind] = parse_response(spec, {"items": [item]})
+        except (KeyError, AttributeError, ValueError, TypeError, OverflowError, OSError):
+            found[kind] = Reading(PRODUCTS[kind], "火山方舟", error="暂无周期数据")
+    return found, ""
+
+
+def auto_plans(plans, config):
+    manual = {s["kind"] for s in config.get("sources", [])}
+    return {"ark:" + kind: row for kind, row in plans.items() if kind not in manual}
+
+
+class PlanScan(QThread):
+    ready = pyqtSignal(object, str)
+
+    def run(self):
+        try:
+            rows, message = discover_plans()
+        except Exception:
+            rows, message = None, "方舟查询失败"
+        self.ready.emit(rows, message)
 
 
 def fetch(spec, key=None):

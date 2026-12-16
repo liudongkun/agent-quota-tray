@@ -53,6 +53,7 @@ class CodexQuotaSnapshot:
     snapshot_time: Optional[datetime] = None
     error: str = ""
     report: Optional[Report] = None
+    providers: dict = field(default_factory=dict, repr=False)
 
 
 def _parse_iso_ts(ts_str: str) -> Optional[datetime]:

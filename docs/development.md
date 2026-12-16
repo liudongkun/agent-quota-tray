@@ -30,7 +30,7 @@ py -3.12 -m venv .venv
 在项目根目录、已激活的 Python 3.12 虚拟环境中执行。
 
 ```powershell
-python -m unittest test_usage test_usage_page
+python -m unittest discover
 python -m pip install pyinstaller
 python -m PyInstaller --windowed --onedir --noupx --name AIQuota --icon quota.ico --add-data "assets/brands;assets/brands" --hidden-import zstandard.backend_c app.py
 python -m PyInstaller --onefile --console --noupx --distpath dist/AIQuota --name ClaudeStatus --icon quota.ico claude_status.py
