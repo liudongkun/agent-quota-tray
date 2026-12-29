@@ -1,13 +1,14 @@
-"""Read Codex CLI local session logs (~/.codex/sessions) for rate limits and usage."""
+"""Read live limits from Codex CLI and historical usage from session logs."""
 
 from __future__ import annotations
 
 import io
+from quota_tray.providers.cli_quota import codex_limits
 import os
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import zstandard
-from usage import Ledger, Report, build_report, read_index, folder_name
+from quota_tray.stats.usage import Ledger, Report, build_report, read_index, folder_name
 import json
 import math
 import time
@@ -96,8 +97,6 @@ class SessionStats:
     ledger: Ledger = field(default_factory=Ledger)
     forked: bool = False
     offset: int = 0
-    timestamp: Optional[datetime] = None
-    limits: Optional[dict] = None
     modified: int = 0
     file_id: int = 0
 
@@ -120,6 +119,40 @@ class QuotaReader:
         root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         self.base = Path(sessions_dir) if sessions_dir else root / "sessions"
         self.cache: dict[Path, SessionStats] = {}
+        self.live = sessions_dir is None
+        self.next_check = 0
+        self.quota = CodexQuotaSnapshot(False)
+
+    def refresh_limits(self):
+        try:
+            limits = codex_limits()
+            now = datetime.now().astimezone()
+            snap = CodexQuotaSnapshot(False, snapshot_time=now,
+                                      plan_type=str(limits.get("planType") or "").upper())
+            for key in ("primary", "secondary"):
+                raw = limits.get(key)
+                if not isinstance(raw, dict):
+                    continue
+                minutes = raw.get("windowDurationMins")
+                if minutes not in (300, 10080):
+                    continue
+                window = _make_window("每周" if minutes == 10080 else "5 小时",
+                                      dict(used_percent=raw.get("usedPercent"),
+                                           window_minutes=minutes, resets_at=raw.get("resetsAt")),
+                                      now.timestamp())
+                if minutes == 300:
+                    snap.primary = window
+                else:
+                    snap.secondary = window
+            snap.available = bool(snap.primary or snap.secondary)
+            if not snap.available:
+                snap.error = "Codex 未返回订阅额度"
+            self.quota = snap
+        except FileNotFoundError:
+            self.quota = CodexQuotaSnapshot(False, error="请安装 Codex CLI")
+        except (OSError, KeyError, ValueError, TypeError, AttributeError, OverflowError):
+            self.quota = CodexQuotaSnapshot(False, error="请检查 codex login 或网络")
+        self.next_check = time.monotonic() + 60
 
     def _scan(self, path, stat):
         state = self.cache.get(path)
@@ -174,22 +207,22 @@ class QuotaReader:
                 if not isinstance(limits, dict) or limits.get("limit_id") not in (None, "codex"):
                     continue
                 state.ledger.sample(_make_window("5 小时", limits.get("primary"), stamp.timestamp()), stamp.timestamp())
-                if state.timestamp and stamp < state.timestamp:
-                    continue
-                if any(_make_window(key, limits.get(key), stamp.timestamp())
-                       for key in ("primary", "secondary")):
-                    state.timestamp = stamp
-                    state.limits = limits
         if compressed:
             state.offset = stat.st_size
         state.modified = stat.st_mtime_ns
         self.cache[path] = state
         return state
 
-    def read(self) -> CodexQuotaSnapshot:
+    def read(self, *, active=True, force=False) -> CodexQuotaSnapshot:
+        if self.live and active and (force or time.monotonic() >= self.next_check):
+            self.refresh_limits()
         now = datetime.now().astimezone()
         root = self.base.parent
-        result = CodexQuotaSnapshot(False)
+        result = replace(self.quota)
+        for key in ("primary", "secondary"):
+            window = getattr(result, key)
+            if window and window.resets_at and window.resets_at <= now.timestamp():
+                setattr(result, key, replace(window, expired=True))
         files, ledgers = {}, {}
         issues = 0
         folders = [self.base]
@@ -216,20 +249,10 @@ class QuotaReader:
                 issues += 1
                 continue
             ledgers[uid] = state.ledger
-            if not state.timestamp or (result.snapshot_time and state.timestamp <= result.snapshot_time):
-                continue
-            limits = state.limits
-            result.snapshot_time = state.timestamp
-            result.plan_type = str(limits.get("plan_type") or "").upper()
-            result.primary = _make_window("5 小时", limits.get("primary"), now.timestamp())
-            result.secondary = _make_window("每周", limits.get("secondary"), now.timestamp())
-            result.available = True
         result.report = build_report(now.date(), read_index(root), ledgers, result.primary, issues)
         today = result.report.select(1)
         result.today_tokens = today.total
         result.today_sessions = len(today.sessions)
-        if not result.available:
-            result.error = "等待 Codex 写入额度记录"
         return result
 
 

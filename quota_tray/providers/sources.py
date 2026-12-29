@@ -15,7 +15,7 @@ import win32cred
 import pywintypes
 from PyQt5.QtCore import QThread, pyqtSignal
 
-from codex_reader import WindowQuota
+from quota_tray.providers.codex_reader import WindowQuota
 
 DEEPSEEK = "https://api.deepseek.com/user/balance"
 PRODUCTS = {"coding-plan": "Coding Plan", "agent-plan": "Agent Plan",
@@ -46,7 +46,8 @@ def discover():
             or any(root.glob("state_*.sqlite")) or shutil.which("codex")):
         found["codex"] = "Codex"
     roaming = Path(os.environ.get("APPDATA") or home / "AppData/Roaming")
-    if ((home / ".gemini/antigravity").is_dir() or (roaming / "Antigravity").exists()
+    if (shutil.which("agy") or (home / "AppData/Local/agy/bin/agy.exe").is_file()
+            or (home / ".gemini/antigravity").is_dir() or (roaming / "Antigravity").exists()
             or (home / ".gemini/antigravity-cli/conversations").is_dir()):
         found["gemini"] = "Antigravity"
     if (claude_folder().is_dir() or shutil.which("claude")) and native_claude():

@@ -6,7 +6,7 @@ import os
 import re
 import sqlite3
 
-from usage import Report
+from quota_tray.stats.usage import Report
 
 
 def varint(buf, pos):

@@ -23,3 +23,8 @@ CodexQuota.exe
 .vscode/
 Thumbs.db
 Desktop.ini
+
+# Local regression suite and packaging output
+/tests/
+/test_*.py
+/*.spec

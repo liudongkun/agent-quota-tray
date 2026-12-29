@@ -26,7 +26,7 @@ def logo(key, light):
     name = FILES[key]
     if key == "codex":
         name += "-light" if light else "-dark"
-    return QIcon(str(Path(__file__).parent / "assets" / "brands" / (name + ".png")))
+    return QIcon(str(Path(__file__).resolve().parents[2] / "assets" / "brands" / (name + ".png")))
 
 
 def paint_logo(painter, row, light, x, y, size):

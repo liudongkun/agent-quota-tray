@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import (
 )
 import pywintypes
 
-from sources import KINDS, PRODUCTS, SourceWorker, credential
+from quota_tray.providers.sources import KINDS, PRODUCTS, SourceWorker, credential
 
 
 class SourceDialog(QDialog):
@@ -131,7 +131,7 @@ class SourceDialog(QDialog):
             current = config.get("statusLine") or {}
             previous = current.get("command", "")
             python = Path(sys.executable).with_name("python.exe").as_posix()
-            adapter = Path(__file__).with_name("claude_status.py").as_posix()
+            adapter = (Path(__file__).resolve().parents[2] / "windows" / "claude_status.py").as_posix()
             command = f'"{python}" "{adapter}"'
             if getattr(sys, "frozen", False):
                 command = '"' + Path(sys.executable).with_name("ClaudeStatus.exe").as_posix() + '"'

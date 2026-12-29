@@ -1,9 +1,9 @@
 """Inline statistics inside the quota flyout. No separate top-level windows."""
 from datetime import timedelta
-from brands import brand, logo, compact
+from quota_tray.ui.brands import brand, logo, compact
 from PyQt5.QtCore import QSize
 from PyQt5.QtWidgets import QSizePolicy
-from quota_display import QuotaTrack, meter
+from quota_tray.ui.quota_display import QuotaTrack, meter
 
 from PyQt5.QtCore import Qt, QRectF, QVariantAnimation, QEasingCurve
 from PyQt5.QtGui import QColor, QPainter
@@ -11,7 +11,7 @@ from PyQt5.QtWidgets import (QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLay
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QDoubleSpinBox,
     QScrollArea, QFrame, QStackedWidget, QGraphicsEffect, QToolTip)
 
-from codex_reader import format_tokens as fmt
+from quota_tray.providers.codex_reader import format_tokens as fmt
 
 
 class Flip(QGraphicsEffect):
