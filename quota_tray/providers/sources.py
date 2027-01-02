@@ -5,7 +5,10 @@ import os
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass
+import threading
+from queue import Queue, Empty
+from dataclasses import dataclass, field, replace
+from quota_tray.providers.cli_quota import query, stopping
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -36,6 +39,21 @@ class Reading:
     uid: str = ""
     provider: str = ""
     breakdown: tuple = ()
+    checked_at: str = field(default_factory=lambda: datetime.now().strftime("%H:%M"))
+    failure: str = ""
+
+    @property
+    def cache_label(self):
+        return f"缓存 {self.checked_at}" if self.failure else ""
+
+
+def with_cache(row, previous):
+    if (row.error and previous and not previous.error
+            and (previous.balance or previous.short or previous.week)
+            and row.error not in ("密钥无效或无权限", "请添加 API Key", "未找到有效订阅",
+                                  "请重新登录 arkcli", "未使用原生订阅")):
+        return replace(previous, failure=row.error)
+    return row
 
 
 def discover():
@@ -166,9 +184,7 @@ def ark_executable():
 
 def ark_query(exe, *args):
     env = dict(os.environ, ARKCLI_NO_UPDATE_NOTIFIER="1")
-    task = subprocess.run([exe, *args, "--format", "json"], env=env, timeout=12,
-                          capture_output=True, stdin=subprocess.DEVNULL,
-                          creationflags=subprocess.CREATE_NO_WINDOW)
+    task = query([exe, *args, "--format", "json"], 12, env=env, stderr=subprocess.PIPE)
     if task.returncode:
         if args == ("auth", "status") and b"auth login" in (task.stderr+task.stdout).lower():
             return {"logged_in":False}
@@ -291,6 +307,29 @@ def claude_code():
     return result
 
 
+def fetch_interruptibly(spec, key):
+    # requests may block in DNS or a socket read. Keep the network thread free
+    # of Qt objects so the UI and its QThreads can shut down independently.
+    results = Queue(maxsize=1)
+
+    def request():
+        try:
+            results.put(fetch(spec, key))
+        except Exception:
+            results.put(Reading(spec["name"], "读取失败", error="请检查服务配置"))
+
+    threading.Thread(target=request, daemon=True).start()
+    deadline = time.monotonic() + 20
+    while not stopping():
+        if time.monotonic() >= deadline:
+            return Reading(spec["name"], "", error="查询超时")
+        try:
+            return results.get(timeout=.1)
+        except Empty:
+            continue
+    return Reading(spec["name"], "", error="已取消")
+
+
 class SourceWorker(QThread):
     ready = pyqtSignal(str, object)
 
@@ -300,7 +339,12 @@ class SourceWorker(QThread):
 
     def run(self):
         try:
-            result = claude_code() if self.uid == "claude" else fetch(self.spec, self.key)
+            if self.uid == "claude":
+                result = claude_code()
+            elif self.spec["kind"] in PRODUCTS:
+                result = fetch(self.spec, self.key)
+            else:
+                result = fetch_interruptibly(self.spec, self.key)
         except Exception:
             result = Reading("Claude Code" if self.uid == "claude" else self.spec["name"],
                              "读取失败", error="请检查服务配置")

@@ -7,6 +7,7 @@ import re
 import sqlite3
 
 from quota_tray.stats.usage import Report
+from quota_tray.providers.cli_quota import stopping
 
 
 def varint(buf, pos):
@@ -151,6 +152,8 @@ class ProviderUsage:
         report = Report(date.today(), indexed=True)
         seen = {}
         for path in self.files(key):
+            if stopping():
+                break
             if not path.is_file():
                 continue
             try:
@@ -160,6 +163,7 @@ class ProviderUsage:
                               (f.stat() for f in (path,wal) if f.exists()))
                 if path not in self.cache or self.cache[path][0] != stamp:
                     with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.2)) as db:
+                        db.set_progress_handler(stopping, 2000)
                         db.execute("PRAGMA query_only=ON")
                         db.execute("BEGIN")
                         rows, issues = (gemini if key == "gemini" else deepseek)(db, path)

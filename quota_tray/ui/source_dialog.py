@@ -174,7 +174,7 @@ class SourceDialog(QDialog):
         for uid, name in sources.items():
             reading = self.controller.readings.get(uid)
             origin = self.controller.source_category(uid)
-            status = reading.error if reading and reading.error else ""
+            status = (reading.error or reading.cache_label) if reading else ""
             item = QListWidgetItem(f"{origin}    {name}    {status}")
             item.setData(Qt.UserRole, uid)
             item.setCheckState(Qt.Unchecked if uid in self.cfg.get("hidden", []) else Qt.Checked)
@@ -197,13 +197,18 @@ class SourceDialog(QDialog):
             hidden.discard(uid)
         else:
             hidden.add(uid)
+        previous = self.cfg.get("hidden", [])
         self.cfg["hidden"] = sorted(hidden)
-        self.controller.apply_sources()
+        if not self.controller.apply_sources():
+            self.cfg["hidden"] = previous
         self.reload()
 
     def save_slots(self):
+        previous = self.controller.slot_ids()
         self.cfg["slots"] = [box.currentData() or "" for box in self.slots]
-        self.controller.apply_sources()
+        if not self.controller.apply_sources():
+            self.cfg["slots"] = previous
+            self.reload()
 
     def rescan(self):
         self.controller.scan_sources()
@@ -293,10 +298,17 @@ class SourceDialog(QDialog):
         if not spec or QMessageBox.question(self, "移除监控项", "移除该监控项及其已保存的密钥？") != QMessageBox.Yes:
             return
         uid = spec["id"]
+        index = self.cfg["sources"].index(spec)
+        hidden = self.cfg.get("hidden", [])
         self.cfg["sources"].remove(spec)
         self.cfg["hidden"] = [x for x in self.cfg.get("hidden", []) if x != uid]
+        if not self.controller.apply_sources():
+            self.cfg["sources"].insert(index, spec)
+            self.cfg["hidden"] = hidden
+            self.controller.render_rows()
+            self.message.setText("移除失败 · 请检查目录写入权限")
+            return
         self.controller.readings.pop(uid, None)
-        self.controller.apply_sources()
         self.reload()
         self.new()
         try:
@@ -343,19 +355,41 @@ class SourceDialog(QDialog):
             self.message.setText("连接成功 · " + (result.balance or " · ".join(values)))
             return
         key = self.fields["key"].text().strip()
+        old_key = None
         try:
             if key and spec["kind"] not in PRODUCTS:
+                old_key = credential(uid)
                 credential(uid, key)
         except (pywintypes.error, ValueError):
             self.message.setText("密钥无法存入 Windows 凭据管理器，请检查长度和权限。")
             return
+        original = self.editing.copy() if self.editing else None
+        previous = self.controller.readings.get(uid)
+        checked = self.controller.checked.get(uid)
         if self.editing:
             self.editing.update(spec)
         else:
             self.cfg.setdefault("sources", []).append(spec)
         self.controller.readings[uid] = result
         self.controller.checked[uid] = time.monotonic()
-        self.controller.apply_sources()
+        if not self.controller.apply_sources():
+            if original is None:
+                self.cfg["sources"].remove(spec)
+            else:
+                self.editing.clear()
+                self.editing.update(original)
+            for data, value in ((self.controller.readings, previous), (self.controller.checked, checked)):
+                if value is None:
+                    data.pop(uid, None)
+                else:
+                    data[uid] = value
+            self.message.setText("未保存 · 请检查目录写入权限后重试")
+            if old_key is not None:
+                try:
+                    credential(uid, old_key)
+                except (pywintypes.error, ValueError):
+                    self.message.setText("配置未保存，原密钥恢复失败，请重新设置")
+            return
         self.reload()
         self.new()
         self.message.setText("已保存 · " + (result.error or spec["name"]))

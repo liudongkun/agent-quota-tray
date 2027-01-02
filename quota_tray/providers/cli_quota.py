@@ -1,4 +1,5 @@
 """Run independent quota commands without opening desktop or console windows."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,51 @@ import threading
 
 FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 TIMEOUT = 25
+
+
+_lock = threading.Lock()
+_stopping = threading.Event()
+_commands = set()
+
+
+def stopping():
+    return _stopping.is_set()
+
+
+def cancel_queries():
+    """Stop only the quota commands owned by this application."""
+    _stopping.set()
+    with _lock:
+        for proc in tuple(_commands):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
+@contextmanager
+def command(args, **kwargs):
+    with _lock:
+        if _stopping.is_set():
+            raise InterruptedError()
+        proc = subprocess.Popen(args, creationflags=FLAGS, **kwargs)
+        _commands.add(proc)
+    try:
+        with proc:
+            try:
+                yield proc
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    finally:
+        with _lock:
+            _commands.discard(proc)
+
+
+def query(args, timeout, **kwargs):
+    with command(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, **kwargs) as proc:
+        out, err = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 
 def executable(name):
@@ -37,10 +83,9 @@ def executable(name):
 
 
 def agy_usage():
-    result = subprocess.run([executable("agy"), "--no-server", "usage", "--json"],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, creationflags=FLAGS,
-                            timeout=TIMEOUT, check=True)
+    result = query([executable("agy"), "--no-server", "usage", "--json"],
+                   TIMEOUT, stderr=subprocess.DEVNULL)
+    result.check_returncode()
     body = json.loads(result.stdout)
     if body.get("status") != "SUCCESS":
         raise ValueError("usage")
@@ -49,9 +94,8 @@ def agy_usage():
 
 def codex_limits():
     # Keep stdin open until the server replies. Do not start a session or a turn.
-    with subprocess.Popen([executable("codex"), "app-server"], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          creationflags=FLAGS) as proc:
+    with command([executable("codex"), "app-server"], stdin=subprocess.PIPE,
+                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
         deadline = threading.Timer(TIMEOUT, proc.kill)
         deadline.start()
         try:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import io
-from quota_tray.providers.cli_quota import codex_limits
+from quota_tray.providers.cli_quota import codex_limits, stopping
 import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -168,6 +168,8 @@ class QuotaReader:
             state = SessionStats(file_id=stat.st_ino)
         with open_log(path, state.offset) as stream:
             for line in stream:
+                if stopping():
+                    raise InterruptedError()
                 if not line.endswith(b"\n"):
                     break
                 state.offset += len(line)
@@ -214,7 +216,11 @@ class QuotaReader:
         return state
 
     def read(self, *, active=True, force=False) -> CodexQuotaSnapshot:
-        if self.live and active and (force or time.monotonic() >= self.next_check):
+        if not active:
+            self.cache.clear()
+            self.next_check = 0
+            return CodexQuotaSnapshot(False)
+        if self.live and (force or time.monotonic() >= self.next_check):
             self.refresh_limits()
         now = datetime.now().astimezone()
         root = self.base.parent
@@ -230,6 +236,8 @@ class QuotaReader:
             folders.append(root / "archived_sessions")
         for folder in folders:
             for path in folder.rglob("*.jsonl*"):
+                if stopping():
+                    return result
                 if not path.name.endswith((".jsonl", ".jsonl.zst")):
                     continue
                 try:
@@ -243,6 +251,8 @@ class QuotaReader:
         live = {path for path, _ in files.values()}
         self.cache = {p: s for p, s in self.cache.items() if p in live}
         for uid, (path, stat) in files.items():
+            if stopping():
+                return result
             try:
                 state = self._scan(path, stat)
             except (OSError, zstandard.ZstdError):

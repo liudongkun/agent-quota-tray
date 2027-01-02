@@ -4,8 +4,8 @@
 </picture>
 
 <p align="center">
-  <a href="https://github.com/liudongkun/agent-quota-tray/releases/download/v1.3.0/AIQuota-v1.3.0-Windows-x64.zip"><img src="docs/images/download.svg" width="320" alt="下载 Windows x64 免安装版 ZIP"></a><br>
-  <a href="https://github.com/liudongkun/agent-quota-tray/releases/tag/v1.3.0">v1.3.0 · 发行说明与校验值</a>　·　无需安装 Python
+  <a href="https://github.com/liudongkun/agent-quota-tray/releases/download/v1.3.1/AIQuota-v1.3.1-Windows-x64.zip"><img src="docs/images/download.svg" width="320" alt="下载 Windows x64 免安装版 ZIP"></a><br>
+  <a href="https://github.com/liudongkun/agent-quota-tray/releases/tag/v1.3.1">v1.3.1 · 发行说明与校验值</a>　·　无需安装 Python
 </p>
 
 <p align="center">
@@ -22,7 +22,13 @@
 | :--- | :--- | :--- |
 | 选两项常用服务，分别显示在上、下两行。 | 分开看订阅百分比和 API 金额，底部显示今日与累计 Codex 用量。 | 额度条、托盘图标和桌面悬浮随时切换。支持边缘吸附和跟随系统主题。 |
 
-## v1.3.0 · 关闭桌面客户端也能查额度
+## v1.3.1 · 刷新与缓存
+
+查询暂时失败时，面板会保留上次读数，标出「缓存」和读取时间。鼠标悬停可查看失败原因。后台忙时点击刷新，当前查询结束后会再查一次。
+
+本机用量约每分钟自动更新，隐藏 Codex 后会停止扫描其记录。估价页会记住每个模型的单价。[查看本次更新](https://github.com/liudongkun/agent-quota-tray/releases/tag/v1.3.1)
+
+## 关闭桌面客户端也能查额度
 
 Codex 和 Antigravity 现在通过各自的命令行工具（CLI）查询 5 小时和每周剩余额度。首次使用请安装并登录对应的 CLI。额度中心约每分钟刷新一次，点击面板顶部的刷新按钮可立即查询。
 
@@ -46,9 +52,9 @@ Codex 和 Antigravity 现在通过各自的命令行工具（CLI）查询 5 小�
 
 ## 快速开始
 
-**[下载 Windows x64 便携包](https://github.com/liudongkun/agent-quota-tray/releases/download/v1.3.0/AIQuota-v1.3.0-Windows-x64.zip)**
+**[下载 Windows x64 便携包](https://github.com/liudongkun/agent-quota-tray/releases/download/v1.3.1/AIQuota-v1.3.1-Windows-x64.zip)**
 
-1. 将 `AIQuota-v1.3.0-Windows-x64.zip` **全部解压**到可写文件夹，保留 `_internal` 目录。
+1. 将 `AIQuota-v1.3.1-Windows-x64.zip` **全部解压**到可写文件夹，保留 `_internal` 目录。
 2. 双击 **`AIQuota.exe`**。无需安装 Python。点击任务栏额度条或通知区图标，打开面板。
 3. 点刷新识别本地订阅。点右上角 **＋**，添加 API 或调整服务，再用「任务栏」旁的两个下拉框安排显示顺序。
 

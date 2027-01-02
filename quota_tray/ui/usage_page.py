@@ -156,6 +156,7 @@ class UsagePage(QWidget):
         self.last_uid = None
         self.preferences = {}
         self.prices = {}
+        self.save_prices = None
         self.model = ""
         layout = column(self)
         self.selected = "codex"
@@ -251,7 +252,7 @@ class UsagePage(QWidget):
             row.addWidget(b)
             if step<0:
                 row.addWidget(self.name)
-        view.addWidget(QLabel("每百万 Token 单价 · 统一币种，仅本次运行保留",objectName="muted"))
+        view.addWidget(QLabel("每百万 Token 单价 · 统一币种，本机保存",objectName="muted"))
         fields = QHBoxLayout()
         view.addLayout(fields)
         self.boxes = []
@@ -335,7 +336,7 @@ class UsagePage(QWidget):
 
     def other_service(self, row):
         self.summary.setToolTip(row.name)
-        self.subtitle.setText(row.error or row.detail)
+        self.subtitle.setText(row.cache_label or row.error or row.detail)
         self.other.setVisible(not row.error)
         if row.error:
             self.summary.setText(compact(row))
@@ -343,7 +344,7 @@ class UsagePage(QWidget):
         balance = bool(row.balance)
         self.summary.setText(row.balance or row.name)
         if balance:
-            self.subtitle.setText(row.name + "  ·  API 余额")
+            self.subtitle.setText(row.cache_label or row.name + "  ·  API 余额")
         details = list(row.breakdown)
         if balance and (not details or not row.note.startswith("含赠送")) and row.note:
             details.append(("其他",row.note))
@@ -499,11 +500,25 @@ class UsagePage(QWidget):
             box.blockSignals(False)
         self.estimate()
 
+    def load_prices(self, cfg, save):
+        raw = cfg.get("model_prices")
+        if isinstance(raw, dict):
+            self.prices = {k: list(v) for k,v in raw.items()
+                           if isinstance(v, list) and len(v) == 3
+                           and all(type(n) in (int,float) and 0 <= n <= 1000000 for n in v)}
+        cfg["model_prices"] = self.prices
+        self.save_prices = save
+
     def estimate(self):
         if not self.model:
             self.cost.clear()
             return
-        prices = self.prices[self.model] = tuple(box.value() for box in self.boxes)
+        prices = [box.value() for box in self.boxes]
+        if prices != self.prices.get(self.model, [0, 0, 0]):
+            self.prices[self.model] = prices
+            if self.save_prices and not self.save_prices():
+                self.cost.setText("单价未保存 · 请检查目录写入权限")
+                return
         cost = sum(v*n for v,n in zip(prices,self.current.billable[self.model]))/1_000_000
         self.cost.setText(f"估算 {cost:,.5f}   ·   {fmt(self.current.models[self.model])} tokens"
                           if any(prices) else "输入单价即可估算，免费项填 0")
